@@ -65,19 +65,20 @@ func HandoffRecoveredLease(poolDir, path, expectedHolder, holder string) (LeaseI
 		if err != nil {
 			return err
 		}
-		entryCount := len(state.Worktrees)
-		state, index, err := normalizeStatePaths(state)
-		if err != nil {
-			return err
-		}
-		if len(state.Worktrees) != entryCount {
+		// A handoff names exactly one record. Refuse while any record shares its
+		// directory with another (an alias twin ReadState would merge, or two
+		// reserved spellings it keeps apart) rather than pick one of them.
+		if len(collapseAliasedEntries(state, os.Stat).Worktrees) != len(state.Worktrees) {
 			return fmt.Errorf("handoff state contains duplicate worktree aliases; inspect with treehouse status first")
 		}
-		i, ok := index.find(resolved, info)
-		if !ok {
+		matches := worktreeIndexesByIdentity(state, resolved, info)
+		if len(matches) > 1 {
+			return fmt.Errorf("handoff state contains duplicate worktree aliases; inspect with treehouse status first")
+		}
+		if len(matches) == 0 {
 			return fmt.Errorf("worktree %s is not managed by treehouse", path)
 		}
-		wt := &state.Worktrees[i]
+		wt := &state.Worktrees[matches[0]]
 		if wt.Destroying {
 			return fmt.Errorf("worktree %s is being destroyed", wt.Name)
 		}
@@ -112,6 +113,23 @@ func HandoffRecoveredLease(poolDir, path, expectedHolder, holder string) (LeaseI
 		return nil
 	})
 	return lease, err
+}
+
+// worktreeIndexesByIdentity returns every entry recording path, by exact
+// spelling or by directory identity.
+func worktreeIndexesByIdentity(state State, path string, info os.FileInfo) []int {
+	var matches []int
+	for i, wt := range state.Worktrees {
+		if wt.Path == path {
+			matches = append(matches, i)
+			continue
+		}
+		other, err := os.Stat(wt.Path)
+		if err == nil && other.IsDir() && os.SameFile(info, other) {
+			matches = append(matches, i)
+		}
+	}
+	return matches
 }
 
 // StateFileEntryExists reports whether the pool state file has a directory entry,

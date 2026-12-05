@@ -21,6 +21,7 @@ var (
 	returnAll           bool
 	returnIfLeaseID     string
 	returnIfLeaseHolder string
+	returnIfClean       bool
 )
 
 var (
@@ -33,8 +34,9 @@ var (
 // it. The two travel together because a path can find its own pool while a name
 // can only be resolved through the repository, and every later step needs both.
 type returnTarget struct {
-	path    string
-	poolDir string
+	path        string
+	poolDir     string
+	displayPath string
 }
 
 var returnCmd = &cobra.Command{
@@ -64,11 +66,10 @@ already resolves keeps resolving to exactly the same worktree.
 
 --all acts on every slot somebody is holding. It leaves alone a slot
 'treehouse status' reports idle ('available', 'foreign-idle' or
-'unknown-reuse': nothing to return) or 'damaged' (its
-marker cannot be read, so 'treehouse destroy' - not return - is what removes
-it), and a slot reported 'you're here' that is otherwise parked, clean and
-quiet: standing in a slot is not holding it, and 'treehouse enter' promises not
-to touch pool state. Stand in a slot that is leased, dirty, or running
+'unknown-reuse': nothing to return) or 'damaged' (its marker is missing or
+invalid; inspect it before attempting removal), and a slot reported 'you're
+here' that is otherwise parked, clean and quiet: standing in a slot is not
+holding it, and 'treehouse enter' promises not to touch pool state. Stand in a slot that is leased, dirty, or running
 something and --all returns it like any other.
 
 Holding leased and in-use slots in scope is deliberately wider than 'prune' and
@@ -80,14 +81,33 @@ saw: a slot is skipped unless the same lease, or the same absence of one, and th
 same 'treehouse get' session still hold it, so a slot leased, returned, or handed
 to another 'treehouse get' since the listing is left alone. --all takes no path
 or name, and cannot be combined with the --if-lease-* conditions, which target a
-single lease identity. A slot 'treehouse status' reports as recovered is never
-returned by --all; check it and return it by name.`,
+single lease identity. Recovered entries and incomplete acquisitions are never
+returned by --all; inspect them and return each worktree by name.
+
+  treehouse return <path|name> --if-clean
+
+--if-clean returns the worktree only if nothing would be lost: no live
+process in it, no uncommitted changes (untracked files included), no seeded
+file that differs from the file it was copied from, and no commit that
+neither a remote-tracking ref nor the base branch it is parked on contains.
+It records HEAD first and judges every check against it, under the same pool
+lock as the reset, after any --if-lease-* condition matched, then checks again
+immediately before the reset. It changes nothing until every check passes:
+it never prompts, terminates processes, or runs a checkout. On a refusal the
+worktree, its checkout, and its lease are left exactly as found,
+the exit status is 4, and stdout carries one word naming the blocker:
+processes, dirty, unpushed, or unsupported. --if-clean supports Git
+worktrees only; a jj workspace is refused as unsupported before any change.
+It cannot be combined with --force or --all.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if cmd.Flags().Changed("if-lease-id") && returnIfLeaseID == "" {
 			return fmt.Errorf("--if-lease-id cannot be empty")
 		}
 
 		conditional := cmd.Flags().Changed("if-lease-id") || cmd.Flags().Changed("if-lease-holder")
+		if returnIfClean && returnForce {
+			return fmt.Errorf("--if-clean cannot be combined with --force; --force discards the work --if-clean protects")
+		}
 
 		if returnAll {
 			if len(args) > 0 {
@@ -95,6 +115,9 @@ returned by --all; check it and return it by name.`,
 			}
 			if conditional {
 				return fmt.Errorf("--all cannot be combined with --if-lease-id or --if-lease-holder; a lease condition identifies one acquisition, so name that worktree instead")
+			}
+			if returnIfClean {
+				return fmt.Errorf("--all cannot be combined with --if-clean; name each worktree to return it only if clean")
 			}
 			return returnHeldWorktrees()
 		}
@@ -111,7 +134,16 @@ returned by --all; check it and return it by name.`,
 		if cmd.Flags().Changed("if-lease-holder") {
 			preconditions.ExpectedLeaseHolder = &returnIfLeaseHolder
 		}
+		preconditions.RequireClean = returnIfClean
 		err = releaseWorktree(target, preconditions)
+		var notClean *pool.NotCleanError
+		if errors.As(err, &notClean) {
+			// The blocker is the only stdout output, so a caller can capture it
+			// without parsing diagnostics.
+			fmt.Fprintln(os.Stdout, notClean.Blocker)
+			return withExitCode(ExitNotClean, fmt.Errorf(
+				"🌳 worktree not returned: %s. It and its lease were left exactly as found", notClean.Detail))
+		}
 		// An abort is not a success: the worktree, and any lease on it, are
 		// exactly as they were found. Reporting exit 0 here let a caller
 		// conclude the slot was released, so a leaked lease starved the pool
@@ -119,12 +151,12 @@ returned by --all; check it and return it by name.`,
 		if errors.Is(err, errReturnAbortedNonTTY) {
 			return withExitCode(ExitNotReturned, fmt.Errorf(
 				"🌳 worktree not returned: it has uncommitted changes and the confirmation could not be answered (stdin reached EOF); prune will not reclaim this slot. Use treehouse return --force %s to clean and return it",
-				quoteReturnPath(target.path)))
+				quoteReturnPath(target.displayPath)))
 		}
 		if errors.Is(err, errReturnAborted) {
 			return withExitCode(ExitNotReturned, fmt.Errorf(
 				"🌳 worktree not returned: cleaning declined, so its uncommitted changes remain and prune will not reclaim this slot. Use treehouse return --force %s to clean and return it",
-				quoteReturnPath(target.path)))
+				quoteReturnPath(target.displayPath)))
 		}
 		if err != nil {
 			return fmt.Errorf("failed to return worktree: %w", err)
@@ -140,6 +172,7 @@ func init() {
 	returnCmd.Flags().BoolVar(&returnAll, "all", false, "Return every held worktree in this repository's pool (leaves alone slots nobody holds)")
 	returnCmd.Flags().StringVar(&returnIfLeaseID, "if-lease-id", "", "Return only if the current lease has this identity")
 	returnCmd.Flags().StringVar(&returnIfLeaseHolder, "if-lease-holder", "", "Return only if the current lease has this holder")
+	returnCmd.Flags().BoolVar(&returnIfClean, "if-clean", false, "Return only if no process, uncommitted change, or unpushed commit would be lost; otherwise exit 4 and print the blocker")
 	rootCmd.AddCommand(returnCmd)
 }
 
@@ -159,12 +192,20 @@ func releaseWorktree(target returnTarget, preconditions pool.ReleasePrecondition
 	if err := pool.ValidateReleasePreconditions(target.poolDir, target.path, preconditions, nil); err != nil {
 		return err
 	}
-	if err := confirmWorktreeReturn(target.path); err != nil {
-		return err
+	// A clean-only return never prompts: the release refuses dirtiness
+	// itself, under the lock, instead of offering to discard it.
+	if !preconditions.RequireClean {
+		if err := confirmWorktreeReturn(target.path); err != nil {
+			return err
+		}
 	}
-	return pool.ReleaseConditional(target.poolDir, target.path, returnBaseBranch(target.path), preconditions, func() error {
-		return finalizeWorktreeReturn(target.path)
-	})
+	// A clean-only release must change nothing until it has verified
+	// everything, so it gets no detach-and-terminate step.
+	var finalize func() error
+	if !preconditions.RequireClean {
+		finalize = func() error { return finalizeWorktreeReturn(target.path) }
+	}
+	return pool.ReleaseConditional(target.poolDir, target.path, returnBaseBranch(target.path), preconditions, finalize)
 }
 
 // bulkReturnPreconditions carries the RESERVATION the `--all` listing observed
@@ -184,8 +225,9 @@ func releaseWorktree(target returnTarget, preconditions pool.ReleasePrecondition
 // reservation changing is still reclaimed, which is what `--all` does to in-use
 // slots by design.
 //
-// Every bulk release also refuses a recovered entry, including one recovered
-// after the listing (for example, when a state key is invalidated mid-run). A
+// Every bulk release also refuses incomplete acquisitions and recovered
+// entries, including one recovered after the listing (for example, when a
+// state key is invalidated mid-run). The check runs under the release lock. A
 // recovered lease is a persistent quarantine, so such a slot needs a named
 // return after inspection.
 func bulkReturnPreconditions(wt pool.WorktreeStatus) pool.ReleasePreconditions {
@@ -197,18 +239,21 @@ func bulkReturnPreconditions(wt pool.WorktreeStatus) pool.ReleasePreconditions {
 //
 // Idle slots (available, foreign-idle, unknown-reuse) are excluded because there
 // is nothing to return: the slot is already parked. Damaged is excluded because its
-// marker is missing or unreadable, so neither the detach nor the reset a return
-// performs can be judged safe, and `destroy` - which `status` already spells out
-// for such a slot - is the verb that removes it. So is a slot reported
-// "you're here" that `pool.WorktreeStatus.HeldOnlyByCwd` marks as held by
+// marker is missing, unreadable, or invalid, so neither the detach nor the reset
+// a return performs can be judged safe. The marker requires inspection before
+// reuse or removal. So is a slot reported "you're here" that
+// `pool.WorktreeStatus.HeldOnlyByCwd` marks as held by
 // nobody: it is parked, clean and quiet, and the caller's own shell standing in
 // it is the only reason it is not reported idle. `treehouse enter` is
 // documented to leave pool state untouched, so resetting such a slot - and
 // counting it among the held worktrees returned - would break that promise.
-// Everything else (leased, in-use, dirty, unverified, and a "you're here" slot
-// that is any of those underneath) is a slot somebody is holding, which is
-// exactly what a bulk return exists to reclaim. Only known held statuses
-// qualify; foreign-idle, unknown-reuse and unrecognized values fail closed.
+// An idle locked slot is a target only when its HEAD.lock is Treehouse-owned,
+// which return can recover; an anonymous lock needs manual inspection and is
+// skipped. Everything else (leased, in-use, dirty, unverified, and a "you're
+// here" slot that is any of those underneath) is a slot somebody is holding,
+// which is exactly what a bulk return exists to reclaim. Only known held
+// statuses qualify; foreign-idle, unknown-reuse and unrecognized values fail
+// closed.
 //
 // That is deliberately WIDER than the other bulk verbs: prune skips a leased
 // slot and destroy removes one only when its exact path is named with
@@ -217,14 +262,16 @@ func bulkReturnPreconditions(wt pool.WorktreeStatus) pool.ReleasePreconditions {
 // gone is the whole point of the verb. Standing in a slot is not holding it,
 // which is why that one case is the exception rather than a narrowing.
 //
-// Naming a damaged slot, or the slot you are standing in, explicitly still
-// returns it, unchanged: the narrow target is a deliberate act, while the bulk
-// one must not surprise.
+// An explicit return can clear a missing-marker slot's reservation without
+// resetting its files. That does not repair its marker or make it reusable.
+// The narrow target is a deliberate act, while the bulk one must not surprise.
 func returnableStatus(wt pool.WorktreeStatus) bool {
 	if wt.HeldOnlyByCwd {
 		return false
 	}
 	switch wt.Status {
+	case pool.StatusLocked:
+		return wt.LockOwned
 	case pool.StatusDirty, pool.StatusInUse, pool.StatusLeased, pool.StatusHere, pool.StatusUnverified:
 		return true
 	default:
@@ -241,16 +288,17 @@ func returnableStatus(wt pool.WorktreeStatus) bool {
 //
 // A slot is skipped, and the run neither fails nor reports an abort for it,
 // when its reservation is no longer the one the listing saw (returned, taken
-// over, or handed to a new `treehouse get` since) or when it is a recovered slot
-// (below). Nothing went wrong in
+// over, or handed to a new `treehouse get` since) or when it is a quarantined
+// slot (below). Nothing went wrong in
 // either case, and calling them failures made a quarantined pool exit 1 on
 // every retry forever. A run where every slot was skipped still exits 0:
 // nothing it set out to return was still there to return.
 //
 // A slot nobody holds - available, foreign-idle, unknown-reuse, damaged, or
-// one the caller merely stands in - is never a target and is counted separately. A recovered slot
-// is a persistent quarantine (including a 3.0.0 upgrade quarantine); it is
-// counted held and skipped, and only a named return releases it.
+// one the caller merely stands in - is never a target and is counted separately. A slot
+// protected by the quarantine refusal above (a recovered entry, including a
+// 3.0.0 upgrade quarantine, or an incomplete acquisition) is counted held and
+// skipped, and only a named return releases it.
 func returnHeldWorktrees() error {
 	poolDir, err := repositoryPoolDir()
 	if err != nil {
@@ -272,9 +320,9 @@ func returnHeldWorktrees() error {
 	var targets []pool.WorktreeStatus
 	var notHeld, recovered int
 	for _, wt := range worktrees {
-		if wt.Status == pool.StatusLeased && wt.LeaseHolder == pool.RecoveredLeaseHolder {
+		if wt.Status == pool.StatusLeased && pool.IsQuarantinedLeaseHolder(wt.LeaseHolder) {
 			recovered++
-			fmt.Fprintf(os.Stderr, "🌳 Leaving %s at %s leased: it was recovered, so nothing proves it idle and it is only returned by name. Check it, then run: treehouse return %s\n", wt.Name, ui.PrettyPath(wt.Path), quoteReturnPath(wt.Path))
+			fmt.Fprintf(os.Stderr, "🌳 Leaving %s at %s leased: it is quarantined, so nothing proves it idle and it is only returned by name. Check it, then run: treehouse return %s\n", wt.Name, ui.PrettyPath(wt.Path), quoteReturnPath(wt.Path))
 			continue
 		}
 		if returnableStatus(wt) {
@@ -307,7 +355,7 @@ func returnHeldWorktrees() error {
 			fmt.Fprintf(os.Stderr, "   %s skipped: it is no longer the acquisition this run listed, so it was left alone (%v).\n", wt.Name, err)
 		case errors.Is(err, pool.ErrRecoveredEntry):
 			skipped = append(skipped, wt.Name)
-			fmt.Fprintf(os.Stderr, "   %s skipped: it was recovered since this run listed it, so it is only returned by name. Check it, then run: treehouse return %s\n", wt.Name, quoteReturnPath(wt.Path))
+			fmt.Fprintf(os.Stderr, "   %s skipped: it was quarantined since this run listed it, so it is only returned by name. Check it, then run: treehouse return %s\n", wt.Name, quoteReturnPath(wt.Path))
 		case errors.Is(err, errReturnAborted), errors.Is(err, errReturnAbortedNonTTY):
 			aborted = append(aborted, wt.Name)
 			fmt.Fprintf(os.Stderr, "   %s left as found: its uncommitted changes were kept.\n", wt.Name)
@@ -447,9 +495,9 @@ func resolveReturnTarget(args []string) (returnTarget, error) {
 		return returnTarget{}, err
 	}
 
-	target, pathErr := resolveReturnPath(wtPath, len(args) > 0)
+	poolDir, entry, pathErr := resolveReturnPoolDir(wtPath, len(args) > 0)
 	if pathErr == nil {
-		return target, nil
+		return returnTarget{path: entry.Path, poolDir: poolDir, displayPath: wtPath}, nil
 	}
 	if len(args) == 0 || !errors.Is(pathErr, errReturnWorktreeUnmanaged) || !couldBeWorktreeName(args[0]) {
 		if errors.Is(pathErr, errReturnWorktreeUnmanaged) {
@@ -493,7 +541,7 @@ func resolveReturnTargetByName(name string) (returnTarget, error) {
 	if entry == nil {
 		return returnTarget{}, unknownWorktreeNameError(poolDir, name)
 	}
-	return returnTarget{path: entry.Path, poolDir: poolDir}, nil
+	return returnTarget{path: entry.Path, poolDir: poolDir, displayPath: entry.Path}, nil
 }
 
 // unknownWorktreeNameError reports an argument that resolved as neither
@@ -567,7 +615,7 @@ func poolDirForRepoRoot(repoRoot string) (string, error) {
 	return resolvePoolDir(repoRoot, cfg)
 }
 
-func resolveReturnPath(wtPath string, explicitPath bool) (returnTarget, error) {
+func resolveReturnPoolDir(wtPath string, explicitPath bool) (string, *pool.WorktreeEntry, error) {
 	// The built-in layout puts a worktree two levels under its pool, which lets a
 	// return succeed even when the repository is gone. The candidate is confirmed
 	// to be a pool first, exactly as destroy does: a worktree_path worktree lives
@@ -576,10 +624,10 @@ func resolveReturnPath(wtPath string, explicitPath bool) (returnTarget, error) {
 	if pathPoolDir := filepath.Dir(filepath.Dir(wtPath)); pool.IsPoolDir(pathPoolDir) {
 		entry, err := pool.FindByPath(pathPoolDir, wtPath)
 		if err != nil {
-			return returnTarget{}, err
+			return "", nil, err
 		}
 		if entry != nil {
-			return returnTarget{path: entry.Path, poolDir: pathPoolDir}, nil
+			return pathPoolDir, entry, nil
 		}
 	}
 
@@ -592,22 +640,22 @@ func resolveReturnPath(wtPath string, explicitPath bool) (returnTarget, error) {
 	}
 	if err != nil {
 		if explicitPath {
-			return returnTarget{}, errReturnWorktreeUnmanaged
+			return "", nil, errReturnWorktreeUnmanaged
 		}
-		return returnTarget{}, fmt.Errorf("not in a git or jj repository: %w", err)
+		return "", nil, fmt.Errorf("not in a git or jj repository: %w", err)
 	}
 
 	fallbackPoolDir, err := poolDirForRepoRoot(repoRoot)
 	if err != nil {
-		return returnTarget{}, err
+		return "", nil, err
 	}
 
 	entry, err := pool.FindByPath(fallbackPoolDir, wtPath)
 	if err != nil {
-		return returnTarget{}, err
+		return "", nil, err
 	}
 	if entry == nil {
-		return returnTarget{}, errReturnWorktreeUnmanaged
+		return "", nil, errReturnWorktreeUnmanaged
 	}
-	return returnTarget{path: entry.Path, poolDir: fallbackPoolDir}, nil
+	return fallbackPoolDir, entry, nil
 }

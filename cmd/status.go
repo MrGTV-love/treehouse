@@ -30,6 +30,7 @@ type statusJSONWorktree struct {
 	Branch         string              `json:"branch"`
 	Detached       bool                `json:"detached,omitempty"`
 	BranchErr      string              `json:"branch_error,omitempty"`
+	LockError      string              `json:"lock_error,omitempty"`
 	RecoveryReason string              `json:"recovery_reason,omitempty"`
 	RecoveryBackup string              `json:"recovery_backup,omitempty"`
 	Flavor         string              `json:"flavor,omitempty"`
@@ -78,6 +79,7 @@ var statusCmd = &cobra.Command{
 		magenta := color.New(color.FgMagenta).SprintFunc()
 
 		fmt.Fprintln(os.Stdout, baseBranchLine(repoRoot, cfg, yellow))
+		fmt.Fprintln(os.Stdout, poolLimitLine(repoRoot, cfg, len(worktrees), yellow))
 
 		if len(worktrees) == 0 {
 			if listErr == nil {
@@ -112,6 +114,8 @@ var statusCmd = &cobra.Command{
 				status = red(wt.Status)
 			case pool.StatusUnverified:
 				status = red(wt.Status)
+			case pool.StatusLocked:
+				status = yellow(wt.Status)
 			}
 
 			// Names and uncolored statuses share fixed columns before the path.
@@ -126,24 +130,27 @@ var statusCmd = &cobra.Command{
 			if wt.BranchErr != "" {
 				line += yellow(fmt.Sprintf("  (branch unreadable: %s)", wt.BranchErr))
 			}
+			if wt.LockError != "" {
+				line += yellow(fmt.Sprintf("  (%s)", wt.LockError))
+			}
 			if wt.Status == pool.StatusLeased && wt.LeaseHolder != "" {
 				line += fmt.Sprintf("  (held by %s)", wt.LeaseHolder)
 			}
 			if wt.LeaseHolder == pool.RecoveredLeaseHolder {
-				line += yellow(fmt.Sprintf("  (recovery held: %s; inspect it, then free it with: treehouse return %s)", wt.RecoveryReason, quoteReturnPath(wt.Path)))
+				recovery := wt.RecoveryReason
+				if wt.Status != pool.StatusDamaged {
+					recovery += fmt.Sprintf("; inspect it, then free it with: treehouse return %s", quoteReturnPath(wt.Path))
+				}
+				line += yellow(fmt.Sprintf("  (recovery held: %s)", recovery))
 			}
 			if wt.RecoveryBackup != "" {
 				line += yellow(fmt.Sprintf("  (recovered untracked files kept in %s)", ui.PrettyPath(wt.RecoveryBackup)))
 			}
-			if wt.Flavor != "" && wt.Flavor != repoFlavor {
+			if wt.Status != pool.StatusDamaged && wt.Flavor != "" && wt.Flavor != repoFlavor {
 				line += yellow(fmt.Sprintf("  (%s-flavored; repo selects %s — destroy to migrate)", wt.Flavor, repoFlavor))
 			}
 			if wt.Status == pool.StatusDamaged {
-				if wt.LeaseHolder != "" {
-					line += yellow(fmt.Sprintf("  (marker unreadable — 'treehouse destroy %s --include-leased --include-unlanded --yes' to remove)", ui.PrettyPath(wt.Path)))
-				} else {
-					line += yellow(fmt.Sprintf("  (no .git or .jj marker — 'treehouse destroy %s --include-unlanded' to remove)", ui.PrettyPath(wt.Path)))
-				}
+				line += yellow("  (" + pool.DamagedWorktreeAdvice + ")")
 			}
 			fmt.Fprintln(os.Stdout, line)
 
@@ -183,6 +190,17 @@ func baseBranchLine(repoRoot string, cfg config.Config, warn func(a ...interface
 	return prefix + cfg.BaseBranch + "  (configured)"
 }
 
+// poolLimitLine reports how many worktrees the pool holds against the
+// effective max_trees, and which layer supplied that maximum. A full pool also
+// says how to raise it. Human output only; status --json stays a bare array.
+func poolLimitLine(repoRoot string, cfg config.Config, count int, warn func(a ...interface{}) string) string {
+	line := fmt.Sprintf("pool  %d/%d worktrees  (max_trees from %s)", count, cfg.MaxTrees, cfg.MaxTreesSource.Describe())
+	if count >= cfg.MaxTrees {
+		line += warn(fmt.Sprintf("\n      full: 'treehouse get' cannot create another worktree unless one is reusable; %s", cfg.MaxTreesSource.RaiseAdvice(repoRoot)))
+	}
+	return line
+}
+
 func writeStatusJSON(worktrees []pool.WorktreeStatus) error {
 	output := make([]statusJSONWorktree, 0, len(worktrees))
 	for _, wt := range worktrees {
@@ -193,6 +211,7 @@ func writeStatusJSON(worktrees []pool.WorktreeStatus) error {
 			Branch:         wt.Branch,
 			Detached:       wt.Detached,
 			BranchErr:      wt.BranchErr,
+			LockError:      wt.LockError,
 			RecoveryReason: wt.RecoveryReason,
 			RecoveryBackup: wt.RecoveryBackup,
 			Flavor:         wt.Flavor,

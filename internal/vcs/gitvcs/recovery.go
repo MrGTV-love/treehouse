@@ -134,3 +134,22 @@ func headContainedOnRemote(dir, ownerRoot string) bool {
 	out, err := gitOutputEnv(dir, nil, revisions.Bytes(), "--no-replace-objects", "rev-list", "-n", "1", "--stdin", "--")
 	return err == nil && len(bytes.TrimSpace(out)) == 0
 }
+
+// commitContained requires commit ancestry, not squash equivalence. It asks
+// for any commit reachable from rev but from no remote-tracking ref and not
+// from the base branch; rev is contained exactly when there is none. One walk
+// replaces a merge-base per remote ref, which took minutes in repositories
+// with thousands of remote refs.
+func commitContained(dir, rev, base string) bool {
+	args := []string{"rev-list", "-n", "1", rev, "--not", "--remotes"}
+	if base != "" {
+		// rev-list fails on a missing ref, so only a verified base may join the
+		// walk; refs/remotes/origin/<base> is already covered by --remotes.
+		ref := "refs/heads/" + base
+		if _, err := runGitRaw(dir, "show-ref", "--verify", "--quiet", ref); err == nil {
+			args = append(args, ref)
+		}
+	}
+	out, err := runGitRaw(dir, append(args, "--")...)
+	return err == nil && len(bytes.TrimSpace(out)) == 0
+}

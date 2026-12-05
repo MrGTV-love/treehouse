@@ -1288,22 +1288,24 @@ func ResetWorktreeWithSeededPaths(worktreePath, branch string, seededPaths []str
 // is updated with read-tree/clean, which do not need the lock; see lockHead
 // for how HEAD itself is committed.
 func ResetWorktreeToRef(worktreePath, ref, expectedHead string, requireClean bool) error {
-	return resetWorktreeToRef(worktreePath, ref, expectedHead, requireClean, nil, false)
+	return resetWorktreeToRef(worktreePath, ref, expectedHead, requireClean, nil, false, nil)
 }
 
 // ResetWorktreeToRefWithSeededPaths removes the pool's trusted seed inventory
 // before restoring tracked content. A nil inventory does not authorize any
 // ignored-file deletion.
 func ResetWorktreeToRefWithSeededPaths(worktreePath, ref, expectedHead string, requireClean bool, seededPaths []string) error {
-	return resetWorktreeToRef(worktreePath, ref, expectedHead, requireClean, seededPaths, true)
+	return resetWorktreeToRef(worktreePath, ref, expectedHead, requireClean, seededPaths, true, nil)
 }
 
-func resetWorktreeToRef(worktreePath, ref, expectedHead string, requireClean bool, seededPaths []string, cleanSeeds bool) error {
+// resetWorktreeToRef runs verify, when non-nil, after HEAD is locked and
+// compared and before anything is removed or rewritten.
+func resetWorktreeToRef(worktreePath, ref, expectedHead string, requireClean bool, seededPaths []string, cleanSeeds bool, verify func() error) error {
 	if !isCommitID(expectedHead) || !isCommitID(ref) {
 		return fmt.Errorf("worktree reset requires resolved commit IDs")
 	}
 	var cleanupIdentity os.FileInfo
-	if cleanSeeds && seededPaths != nil {
+	if verify != nil || cleanSeeds && seededPaths != nil {
 		worktree, err := openDirectoryNoFollow(worktreePath)
 		if err != nil {
 			return err
@@ -1326,26 +1328,66 @@ func resetWorktreeToRef(worktreePath, ref, expectedHead string, requireClean boo
 			return err
 		}
 		if dirty {
+			// A clean-only caller names the change; a nil verdict must still
+			// refuse, because the tree is dirty and nothing was reset.
+			if verify != nil {
+				if err := verify(); err != nil {
+					return err
+				}
+			}
 			return fmt.Errorf("worktree became dirty after safety check")
 		}
 	}
-	if cleanSeeds {
-		if seededPaths != nil {
-			err = removeSeededPaths(worktreePath, seededPaths, cleanupIdentity)
+	if verify != nil {
+		if err := verify(); err != nil {
+			return err
 		}
+		// The verdict is about the directory recorded before HEAD was locked.
+		// Refuse before the first write when another directory now sits at the
+		// path, seeded files or not: every step below acts by pathname.
+		root, worktree, err := openCleanupRoot(worktreePath, cleanupIdentity, authenticateLinkedWorktree)
 		if err != nil {
 			return err
 		}
+		root.Close()
+		worktree.Close()
 	}
-
+	rollback := func(step string, cause error) error {
+		if verify == nil {
+			return fmt.Errorf("%s failed: %w", step, cause)
+		}
+		root, worktree, err := openCleanupRoot(worktreePath, cleanupIdentity, authenticateLinkedWorktree)
+		if err != nil {
+			return fmt.Errorf("%s failed: %w (restore skipped because worktree was replaced: %v)", step, cause, err)
+		}
+		root.Close()
+		worktree.Close()
+		_, restoreErr := runGit(worktreePath, "read-tree", "--reset", "-u", expectedHead)
+		if restoreErr != nil {
+			return fmt.Errorf("%s failed: %w (also could not restore HEAD %s: %v)", step, cause, expectedHead, restoreErr)
+		}
+		return fmt.Errorf("%s failed: %w", step, cause)
+	}
+	if cleanSeeds && seededPaths != nil {
+		if err := removeSeededPaths(worktreePath, seededPaths, cleanupIdentity); err != nil {
+			return rollback("remove seeded paths", err)
+		}
+	}
 	if _, err := runGit(worktreePath, "read-tree", "--reset", "-u", ref); err != nil {
-		return err
+		return rollback("read-tree reset", err)
 	}
 	if _, err := runGit(worktreePath, "clean", "-fd"); err != nil {
-		return err
+		return rollback("git clean", err)
 	}
-	return move.commit()
+	if err := commitHeadMove(move); err != nil {
+		return rollback("commit reset HEAD", err)
+	}
+	return nil
 }
+
+// commitHeadMove publishes a reset's new HEAD. It is a variable so tests can
+// fail the last step of a reset after the tree was already rewritten.
+var commitHeadMove = func(move headMove) error { return move.commit() }
 
 // headMove holds a worktree's HEAD lock across a reset; commit moves HEAD to the reset target and releases it.
 type headMove interface {
@@ -1387,12 +1429,12 @@ func usesReftable(worktreePath string) (bool, error) {
 	return strings.EqualFold(strings.TrimSpace(string(out)), "reftable"), nil
 }
 
-// headFileLock is git's HEAD.lock (O_CREAT|O_EXCL); commit writes the new HEAD into it and renames it onto HEAD, the protocol git itself uses.
+// headFileLock uses git's HEAD.lock protocol with the ownership witness from head_lock.go.
 type headFileLock struct {
 	file               *os.File
 	headPath, lockPath string
 	newHead            string
-	held               bool
+	unlock             func()
 }
 
 func lockHeadFile(worktreePath, newHead, expectedHead string) (*headFileLock, error) {
@@ -1401,11 +1443,11 @@ func lockHeadFile(worktreePath, newHead, expectedHead string) (*headFileLock, er
 		return nil, err
 	}
 	lockPath := headPath + ".lock"
-	file, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
+	file, unlock, err := openHeadLock(worktreePath, headPath)
 	if err != nil {
-		return nil, fmt.Errorf("cannot lock worktree HEAD: %w", err)
+		return nil, err
 	}
-	l := &headFileLock{file: file, headPath: headPath, lockPath: lockPath, newHead: newHead, held: true}
+	l := &headFileLock{file: file, headPath: headPath, lockPath: lockPath, newHead: newHead, unlock: unlock}
 	head, err := worktreeHead(worktreePath)
 	if err != nil {
 		l.abort()
@@ -1431,16 +1473,11 @@ func (l *headFileLock) commit() error {
 	if err := replaceFile(l.lockPath, l.headPath); err != nil {
 		return err
 	}
-	l.held = false
 	return nil
 }
 
 func (l *headFileLock) abort() {
-	_ = l.file.Close()
-	if l.held {
-		_ = os.Remove(l.lockPath)
-		l.held = false
-	}
+	l.unlock()
 }
 
 // headUpdate is a prepared `git update-ref --stdin` transaction moving a worktree's HEAD; git holds HEAD's lock until it ends.
@@ -1857,58 +1894,31 @@ func authenticateLinkedWorktree(root *os.Root, worktreePath string) error {
 	if !ok || gitDir == "" {
 		return fmt.Errorf("refusing to clean unregistered worktree %s", worktreePath)
 	}
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(worktreePath, gitDir)
-	}
-	backlink, err := os.ReadFile(filepath.Join(filepath.Clean(gitDir), "gitdir"))
+	_, backlink, err := resolveWorktreeRegistration(worktreePath, gitDir)
 	if err != nil {
 		return fmt.Errorf("refusing to clean unregistered worktree %s", worktreePath)
 	}
-	backlinkInfo, err := os.Stat(filepath.Clean(string(bytes.TrimSpace(backlink))))
+	backlinkInfo, err := os.Stat(backlink)
 	if err != nil || !os.SameFile(marker, backlinkInfo) {
 		return fmt.Errorf("refusing to clean unregistered worktree %s", worktreePath)
 	}
 	return nil
 }
 
-func RegisteredWorktreePath(worktreePath string) (string, error) {
-	root, err := os.OpenRoot(worktreePath)
-	if err != nil {
-		return "", err
-	}
-	defer root.Close()
-	marker, err := root.Lstat(".git")
-	if err != nil || !marker.Mode().IsRegular() {
-		return "", fmt.Errorf("unregistered worktree %s", worktreePath)
-	}
-	contents, err := root.ReadFile(".git")
-	if err != nil {
-		return "", err
-	}
-	gitDir, ok := strings.CutPrefix(strings.TrimSuffix(string(contents), "\n"), "gitdir: ")
-	if !ok || gitDir == "" {
-		return "", fmt.Errorf("unregistered worktree %s", worktreePath)
-	}
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(worktreePath, gitDir)
-	}
-	backlink, err := os.ReadFile(filepath.Join(gitDir, "gitdir"))
-	if err != nil {
-		return "", err
-	}
-	registeredMarker := strings.TrimSuffix(string(backlink), "\n")
-	if !filepath.IsAbs(registeredMarker) || filepath.Base(registeredMarker) != ".git" {
-		return "", fmt.Errorf("unregistered worktree %s", worktreePath)
-	}
-	backlinkInfo, err := os.Stat(registeredMarker)
-	if err != nil || !os.SameFile(marker, backlinkInfo) {
-		return "", fmt.Errorf("unregistered worktree %s", worktreePath)
-	}
-	return filepath.Dir(registeredMarker), nil
-}
-
 func DetachWorktree(worktreePath string) error {
-	_, err := runGit(worktreePath, "checkout", "--detach")
+	headPath, err := gitPath(worktreePath, "HEAD")
+	if err != nil {
+		return err
+	}
+	guard, err := takeHeadGuard(headPath)
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
+	if err := recoverHeadLock(worktreePath, headPath); err != nil {
+		return err
+	}
+	_, err = runGit(worktreePath, "checkout", "--detach")
 	return err
 }
 
@@ -2233,6 +2243,34 @@ func (*Backend) IsHeadMergedIntoRef(worktreePath, ref string) (bool, error) {
 	return IsHeadMergedIntoRef(worktreePath, ref)
 }
 func (*Backend) IsDirty(worktreePath string) (bool, error) { return IsDirty(worktreePath) }
+
+// UncommittedWork describes the local changes a reset would discard, or ""
+// when there are none. It uses the recovery check rather than IsDirty, because
+// it also sees edits hidden by skip-worktree, assume-unchanged, or a
+// submodule's ignore setting, and it fails closed.
+func UncommittedWork(worktreePath string) string {
+	untracked, reason := RecoveryWorktree(worktreePath)
+	if reason != "" {
+		return reason
+	}
+	if len(untracked) > 0 {
+		return fmt.Sprintf("%d untracked path(s) are present, starting with %s", len(untracked), untracked[0])
+	}
+	return ""
+}
+
+// IsCommitLanded reports whether every commit reachable from commit is
+// contained in a remote-tracking ref or the local base branch. It fails closed.
+func IsCommitLanded(worktreePath, commit, base string) bool {
+	return isCommitID(commit) && commitContained(worktreePath, commit, base)
+}
+
+// ResetWorktreeToRefVerified is ResetWorktreeToRefWithSeededPaths with
+// requireClean, plus verify, run under HEAD's lock immediately before anything
+// is removed or rewritten.
+func ResetWorktreeToRefVerified(worktreePath, ref, expectedHead string, seededPaths []string, verify func() error) error {
+	return resetWorktreeToRef(worktreePath, ref, expectedHead, true, seededPaths, true, verify)
+}
 
 // IsOriginAccessError reports whether err reads like a failure to reach or
 // use the origin remote, in git's own vocabulary. The patterns lived in the

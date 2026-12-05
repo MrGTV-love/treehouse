@@ -648,9 +648,11 @@ func finalOrphanPruneSafetyCheck(poolDir string, wt WorktreeEntry) (PruneWorktre
 	if err != nil {
 		return worktree, newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotMeasureSize, "refusing unsafe cleanup path", err.Error())
 	}
-	bytes, err := dirSize(worktree.Path)
+	// Only the worktree itself is deleted; a shared pool slot parent is
+	// removed afterward only if empty, so siblings are never walked.
+	bytes, err := inspectRemovalTree(worktree.Path, worktree.Path)
 	if err != nil {
-		return worktree, newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotMeasureSize, "cannot measure size", err.Error())
+		return worktree, removalSkipFromError(wt.Name, wt.Path, err)
 	}
 	worktree.Bytes = bytes
 	if err := vcs.RequireOrphanRemovalAllowed(worktree.Path); err != nil {
@@ -660,15 +662,6 @@ func finalOrphanPruneSafetyCheck(poolDir string, wt WorktreeEntry) (PruneWorktre
 }
 
 func analyzeIdleWorktree(poolDir string, resolveContext pruneContextResolver, wt WorktreeEntry, worktree PruneWorktree, skipped PruneSkipped, options PruneOptions) (PruneWorktree, PruneSkipped, bool, pruneContext, error) {
-	// A markerless slot (its .git/.jj marker is gone) must never have its
-	// facts read through the configured-backend fallback: in an in-project
-	// pool that resolves the repository ENCLOSING the pool, and a clean
-	// enclosing repository would label the damaged slot disposable.
-	if vcs.WorktreeBackendName(worktree.Path) == "" {
-		skipped = newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotVerify, "no .git or .jj marker", "the slot's VCS marker is missing; remove it with 'treehouse destroy "+wt.Path+" --include-unlanded'")
-		return worktree, skipped, true, pruneContext{}, nil
-	}
-
 	if orphaned, detail := backingRepositoryMissing(worktree.Path); orphaned {
 		if !options.PruneOrphans {
 			skipped = newPruneSkipped(wt.Name, wt.Path, PruneSkipOrphanedBackingRepo, pruneOrphanUnverifiedWarning, detail)
@@ -680,9 +673,11 @@ func analyzeIdleWorktree(poolDir string, resolveContext pruneContextResolver, wt
 			skipped = newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotMeasureSize, "refusing unsafe cleanup path", err.Error())
 			return worktree, skipped, true, pruneContext{}, nil
 		}
-		bytes, err := dirSize(worktree.Path)
+		// Only the worktree itself is deleted; a shared pool slot parent is
+		// removed afterward only if empty, so siblings are never walked.
+		bytes, err := inspectRemovalTree(worktree.Path, worktree.Path)
 		if err != nil {
-			skipped = newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotMeasureSize, "cannot measure size", err.Error())
+			skipped = removalSkipFromError(wt.Name, wt.Path, err)
 			return worktree, skipped, true, pruneContext{}, nil
 		}
 		worktree.Bytes = bytes
@@ -691,6 +686,11 @@ func analyzeIdleWorktree(poolDir string, resolveContext pruneContextResolver, wt
 		}
 		worktree.Orphaned = true
 		worktree.Warning = pruneOrphanUnverifiedWarning
+		return worktree, skipped, true, pruneContext{}, nil
+	}
+
+	if vcs.WorktreeBackendName(worktree.Path) == "" {
+		skipped = newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotVerify, "cannot verify VCS marker", DamagedWorktreeAdvice)
 		return worktree, skipped, true, pruneContext{}, nil
 	}
 
@@ -738,9 +738,11 @@ func analyzeIdleWorktree(poolDir string, resolveContext pruneContextResolver, wt
 		skipped = newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotMeasureSize, "refusing unsafe cleanup path", err.Error())
 		return worktree, skipped, true, context, nil
 	}
-	bytes, err := dirSize(worktree.Path)
+	// Only the worktree itself is deleted; a shared pool slot parent is
+	// removed afterward only if empty, so siblings are never walked.
+	bytes, err := inspectRemovalTree(worktree.Path, worktree.Path)
 	if err != nil {
-		skipped = newPruneSkipped(wt.Name, wt.Path, pruneSkipCannotMeasureSize, "cannot measure size", err.Error())
+		skipped = removalSkipFromError(wt.Name, wt.Path, err)
 		return worktree, skipped, true, context, nil
 	}
 	worktree.Bytes = bytes

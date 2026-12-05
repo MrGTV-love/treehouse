@@ -332,6 +332,13 @@ func TestReturnOfDoublyLeasedSlotClearsOnlyItsOwnLease(t *testing.T) {
 	if err := os.MkdirAll(poolDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Acquire records the physical slot path. Relative to a symlinked TMPDIR
+	// spelling the slot path climbs out through "..", and the twin path built
+	// from it would collapse back to the physical spelling instead of the alias.
+	poolDir, err := filepath.EvalSymlinks(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, alias := aliasedPoolOf(t, poolDir)
 	first, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "session-a")
 	if err != nil {

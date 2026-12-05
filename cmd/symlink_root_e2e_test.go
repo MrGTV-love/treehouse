@@ -103,17 +103,21 @@ func TestSymlinkRootKeepsOneLeasePerWorktree(t *testing.T) {
 			}
 			args := []string{"return", "--if-lease-id", first.LeaseID}
 			workDir := repoDir
-			callerPath := physical
+			callerPaths := []string{physical}
 			if returnFromCwd {
 				workDir = physical
-				// A process sees its working directory by its resolved path.
-				if callerPath, err = filepath.EvalSymlinks(physical); err != nil {
+				// Depending on the platform a process sees its working
+				// directory by the spelling it was given (Windows) or by its
+				// resolved path (macOS); either is the caller's own path.
+				resolved, err := filepath.EvalSymlinks(physical)
+				if err != nil {
 					t.Fatal(err)
 				}
+				callerPaths = append(callerPaths, resolved)
 			} else {
 				args = append(args, physical)
 			}
-			if _, stderr, code := runTreehouseFromDir(t, repoDir, workDir, homeDir, env, args...); code != ExitNotReturned || !strings.Contains(stderr, callerPath) {
+			if _, stderr, code := runTreehouseFromDir(t, repoDir, workDir, homeDir, env, args...); code != ExitNotReturned || !containsAny(stderr, callerPaths) {
 				t.Fatalf("dirty return did not retain the caller's path (%d): %s", code, stderr)
 			}
 			assertLeases(first.LeaseID, "leased")
@@ -138,4 +142,13 @@ func TestSymlinkRootKeepsOneLeasePerWorktree(t *testing.T) {
 			}
 		})
 	}
+}
+
+func containsAny(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }

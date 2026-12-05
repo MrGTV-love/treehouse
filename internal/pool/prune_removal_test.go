@@ -268,6 +268,21 @@ func orphanSlot(t *testing.T) (poolDir, wtPath string) {
 	if err := os.RemoveAll(repoDir); err != nil {
 		t.Fatal(err)
 	}
+	// Prune also refuses an orphan holding any file, because nothing is left
+	// to compare it with (TestPruneOrphansRefusesAnyUnverifiablePath). Empty
+	// the checkout so only what each test adds can stop the removal.
+	entries, err := os.ReadDir(wtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == ".git" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(wtPath, entry.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return poolDir, wtPath
 }
 

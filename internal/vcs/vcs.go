@@ -457,7 +457,14 @@ func RemoveCleanWorktree(repoRoot, path string) error {
 // RequireCleanRemovalAllowed applies Git's shared non-forced-removal judgment.
 // It deliberately leaves jj behavior unchanged; only Git has this judgment.
 func RequireCleanRemovalAllowed(repoRoot, poolDir, path string, seededPaths []string) error {
-	if WorktreeBackendName(path) != "git" {
+	// Fail closed on a marker that is present but cannot be verified: reading
+	// it as "not git" would skip the judgment for exactly the slots it exists
+	// to protect.
+	name, err := WorktreeBackendNameChecked(path)
+	if err != nil {
+		return err
+	}
+	if name != "git" {
 		return nil
 	}
 	return gitvcs.RequireCleanRemovalAllowed(repoRoot, poolDir, path, seededPaths)
@@ -466,7 +473,14 @@ func RequireCleanRemovalAllowed(repoRoot, poolDir, path string, seededPaths []st
 // RequireOrphanRemovalAllowed applies Git's removal judgment for a worktree
 // whose backing repository is missing. jj behavior is unchanged.
 func RequireOrphanRemovalAllowed(path string) error {
-	if WorktreeBackendName(path) != "git" {
+	// An orphan's registration is gone by definition, so its marker can never
+	// pass registration validation. Judge every slot that still has a .git
+	// marker rather than reading the failed validation as "not git".
+	present, err := markerPresent(filepath.Join(path, ".git"))
+	if err != nil {
+		return fmt.Errorf("cannot verify orphan worktree marker: %w", err)
+	}
+	if !present {
 		return nil
 	}
 	return gitvcs.RequireOrphanRemovalAllowed(path)

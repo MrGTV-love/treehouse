@@ -1,428 +1,519 @@
 package pool
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/kunchenguid/treehouse/v3/internal/vcs"
+	"github.com/kunchenguid/treehouse/v3/internal/process"
 )
 
-func writeAliasFixture(t *testing.T, poolDir string, entries ...WorktreeEntry) []byte {
-	t.Helper()
-	key, err := ensureStateKey(poolDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range entries {
-		if entries[i].SeedInventoryKnown {
-			entries[i].SeedInventoryDigest = seedInventoryDigest(key, entries[i])
-		}
-	}
-	data, err := json.Marshal(State{Version: stateVersion, Worktrees: entries})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(stateFilePath(poolDir), data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
-
-func TestReadState_AliasPreservesAuthoritativeRecord(t *testing.T) {
-	for _, reverse := range []bool{false, true} {
-		for _, freed := range []bool{false, true} {
-			t.Run(strings.Join([]string{map[bool]string{false: "canonical-first", true: "alias-first"}[reverse], map[bool]string{false: "quarantined", true: "auto-freed"}[freed]}, "/"), func(t *testing.T) {
-				base := t.TempDir()
-				poolDir := filepath.Join(base, "pool")
-				wtPath := makeFakeWorktree(t, poolDir, "1", "repo")
-				alias := filepath.Join(base, "alias")
-				if err := os.Symlink(poolDir, alias); err != nil {
-					t.Skipf("symlinks unavailable: %v", err)
-				}
-				now := time.Unix(1000, 0).UTC()
-				canonical := WorktreeEntry{Name: "1", Path: wtPath, CreatedAt: now, OwnerPID: 42, OwnerStartedAt: 43,
-					Leased: true, LeaseID: "live-id", LeaseHolder: "live-owner", LeasedAt: now, BaseBranch: "feature",
-					SeededPaths: []string{"dependencies/cache"}, SeedInventoryKnown: true, SeedBackend: "git"}
-				duplicate := quarantineEntry("1", filepath.Join(alias, "1", "repo"), "")
-				if freed {
-					releaseEntry(&duplicate)
-				}
-				entries := []WorktreeEntry{canonical, duplicate}
-				if reverse {
-					entries[0], entries[1] = entries[1], entries[0]
-				}
-				writeAliasFixture(t, poolDir, entries...)
-				// Include the original signed inventory in the preservation assertion.
-				for _, entry := range entries {
-					if entry.LeaseID == canonical.LeaseID {
-						canonical = entry
-					}
-				}
-				got, err := ReadState(alias)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(got.Worktrees) != 1 || !reflect.DeepEqual(got.Worktrees[0], canonical) {
-					t.Fatalf("alias load changed live record: got %#v, want %#v", got.Worktrees, canonical)
-				}
-				if err := WriteState(alias, got); err != nil {
-					t.Fatal(err)
-				}
-				reloaded, err := ReadState(poolDir)
-				if err != nil || len(reloaded.Worktrees) != 1 || !reflect.DeepEqual(reloaded.Worktrees[0], canonical) {
-					t.Fatalf("consolidated inventory did not authenticate: %#v (%v)", reloaded, err)
-				}
-				found, err := FindByPath(poolDir, duplicate.Path)
-				if err != nil || found == nil || !reflect.DeepEqual(*found, canonical) {
-					t.Fatalf("alias lookup did not select live record: %#v (%v)", found, err)
-				}
-			})
-		}
-	}
-}
-
-func TestReadState_AliasOwnershipConflictPreserved(t *testing.T) {
-	for _, field := range []string{"lease", "owner", "seed", "base", "destroying", "name"} {
-		t.Run(field, func(t *testing.T) {
-			base := t.TempDir()
-			poolDir := filepath.Join(base, "pool")
-			path := makeFakeWorktree(t, poolDir, "1", "repo")
-			alias := filepath.Join(base, "alias")
-			if err := os.Symlink(poolDir, alias); err != nil {
-				t.Skipf("symlinks unavailable: %v", err)
-			}
-			a := WorktreeEntry{Name: "1", Path: path, Leased: true, LeaseID: "first", LeaseHolder: "owner", SeedInventoryKnown: true}
-			b := a
-			b.Path = filepath.Join(alias, "1", "repo")
-			switch field {
-			case "lease":
-				b.LeaseID = "second"
-			case "owner":
-				b.OwnerPID, b.OwnerStartedAt = 42, 43
-			case "seed":
-				b.SeededPaths, b.SeedBackend = []string{"private-work"}, "git"
-			case "base":
-				b.BaseBranch = "unlanded"
-			case "destroying":
-				b.Destroying = true
-			case "name":
-				b.Name = "2"
-			}
-			original := writeAliasFixture(t, poolDir, a, b)
-			if _, err := ReadState(poolDir); err == nil || !strings.Contains(err.Error(), "conflicting alias records") {
-				t.Fatalf("ambiguous records were accepted: %v", err)
-			}
-			// A lifecycle lookup must also refuse before any callback/reset/removal.
-			called := false
-			err := ValidateReleasePreconditions(poolDir, b.Path, ReleasePreconditions{}, func() error { called = true; return nil })
-			if err == nil || called {
-				t.Fatalf("ambiguous ownership reached mutation callback: called=%t err=%v", called, err)
-			}
-			persisted, err := os.ReadFile(stateFilePath(poolDir))
-			if err != nil || string(persisted) != string(original) {
-				t.Fatalf("ambiguous ownership was rewritten: %v", err)
-			}
-		})
-	}
-}
-
-func TestReadState_DistinctDirectoriesRemainDistinct(t *testing.T) {
+func TestPoolPathIdentityScanStatsRecordedPathsOnce(t *testing.T) {
 	poolDir := t.TempDir()
-	a := makeFakeWorktree(t, poolDir, "1", "Repo")
-	b := makeFakeWorktree(t, poolDir, "2", "repo")
-	writeAliasFixture(t, poolDir,
-		WorktreeEntry{Name: "1", Path: a, Leased: true, LeaseID: "one", SeedInventoryKnown: true},
-		WorktreeEntry{Name: "2", Path: b, Leased: true, LeaseID: "two", SeedInventoryKnown: true})
-	got, err := ReadState(poolDir)
-	if err != nil || len(got.Worktrees) != 2 || got.Worktrees[0].LeaseID != "one" || got.Worktrees[1].LeaseID != "two" {
-		t.Fatalf("distinct slot identities changed: %#v (%v)", got, err)
-	}
-}
-
-func TestReadState_CaseSensitiveSiblingsRemainDistinct(t *testing.T) {
-	poolDir := t.TempDir()
-	a := makeFakeWorktree(t, poolDir, "1", "Repo")
-	b := filepath.Join(poolDir, "1", "repo")
-	if err := os.Mkdir(b, 0755); os.IsExist(err) {
-		t.Skip("filesystem is case-insensitive")
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(b, ".git"), []byte("gitdir: /missing"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	writeAliasFixture(t, poolDir,
-		WorktreeEntry{Name: "1", Path: a, Leased: true, LeaseID: "one", SeedInventoryKnown: true},
-		WorktreeEntry{Name: "other", Path: b, Leased: true, LeaseID: "two", SeedInventoryKnown: true})
-	got, err := ReadState(poolDir)
-	if err != nil || len(got.Worktrees) != 2 || got.Worktrees[0].Path == got.Worktrees[1].Path {
-		t.Fatalf("case-sensitive directories were conflated: %#v (%v)", got, err)
-	}
-}
-
-func registeredAliasFixture(t *testing.T) (poolDir, diskPath, aliasPath, backlinkPath string) {
-	t.Helper()
-	repoDir, poolDir := setupRepo(t)
-	diskPath = filepath.Join(poolDir, "1", "repo")
-	runGit(t, repoDir, "worktree", "add", "--detach", diskPath, "main")
-	alias := filepath.Join(filepath.Dir(poolDir), "alias")
+	alias := filepath.Join(t.TempDir(), "pool")
 	if err := os.Symlink(poolDir, alias); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+		t.Skipf("directory symlinks unavailable: %v", err)
 	}
-	aliasPath = filepath.Join(alias, "1", "repo")
-	marker, err := os.ReadFile(filepath.Join(diskPath, ".git"))
-	if err != nil {
-		t.Fatal(err)
+	var state State
+	for _, name := range []string{"1", "2", "3"} {
+		makeFakeWorktree(t, poolDir, name, "repo")
+		state.Worktrees = append(state.Worktrees, WorktreeEntry{
+			Name: name, Path: filepath.Join(alias, name, "repo"),
+			Leased: true, LeaseID: "lease-" + name, LeaseHolder: "holder-" + name,
+		})
 	}
-	adminDir, ok := strings.CutPrefix(strings.TrimSuffix(string(marker), "\n"), "gitdir: ")
-	if !ok || !filepath.IsAbs(adminDir) {
-		t.Fatalf("unexpected git marker %q", marker)
-	}
-	return poolDir, diskPath, aliasPath, filepath.Join(adminDir, "gitdir")
-}
-
-func TestReadState_IdleAliasesPreserveRegisteredRecord(t *testing.T) {
-	for _, originalIsAlias := range []bool{false, true} {
-		for _, reverse := range []bool{false, true} {
-			for _, equalMetadata := range []bool{false, true} {
-				name := strings.Join([]string{
-					map[bool]string{false: "registered-disk", true: "registered-alias"}[originalIsAlias],
-					map[bool]string{false: "original-first", true: "duplicate-first"}[reverse],
-					map[bool]string{false: "different-created-at", true: "equal-metadata"}[equalMetadata],
-				}, "/")
-				t.Run(name, func(t *testing.T) {
-					poolDir, diskPath, aliasPath, backlinkPath := registeredAliasFixture(t)
-					originalPath, duplicatePath := diskPath, aliasPath
-					if originalIsAlias {
-						originalPath, duplicatePath = aliasPath, diskPath
-					}
-					if err := os.WriteFile(backlinkPath, []byte(filepath.Join(originalPath, ".git")+"\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
-					proven, err := vcs.RegisteredWorktreePath(duplicatePath)
-					if err != nil || proven != originalPath {
-						t.Fatalf("registration proof = %q (%v), want %q", proven, err, originalPath)
-					}
-					original := WorktreeEntry{Name: "1", Path: originalPath, CreatedAt: time.Unix(1000, 0).UTC(), SeedInventoryKnown: true}
-					duplicate := original
-					duplicate.Path = duplicatePath
-					if !equalMetadata {
-						duplicate.CreatedAt = time.Unix(10, 0).UTC()
-					}
-					entries := []WorktreeEntry{original, duplicate}
-					if reverse {
-						entries[0], entries[1] = entries[1], entries[0]
-					}
-					writeAliasFixture(t, poolDir, entries...)
-					for _, entry := range entries {
-						if entry.Path == originalPath {
-							original = entry
-						}
-					}
-					got, err := ReadState(filepath.Dir(filepath.Dir(aliasPath)))
-					if err != nil || len(got.Worktrees) != 1 || !reflect.DeepEqual(got.Worktrees[0], original) {
-						t.Fatalf("registered record changed: %#v (%v), want %#v", got.Worktrees, err, original)
-					}
-					if err := WriteState(poolDir, got); err != nil {
-						t.Fatal(err)
-					}
-					reloaded, err := ReadState(poolDir)
-					if err != nil || len(reloaded.Worktrees) != 1 || !reflect.DeepEqual(reloaded.Worktrees[0], original) {
-						t.Fatalf("reloaded record changed: %#v (%v), want %#v", reloaded.Worktrees, err, original)
-					}
-					for _, path := range []string{originalPath, duplicatePath} {
-						found, err := FindByPath(poolDir, path)
-						if err != nil || found == nil || !reflect.DeepEqual(*found, original) {
-							t.Fatalf("lookup %s changed record: %#v (%v)", path, found, err)
-						}
-					}
-				})
+	for _, tc := range []struct {
+		name      string
+		root      string
+		wantStats int
+	}{
+		{"physical-root", poolDir, 1},
+		{"recorded-root", alias, 0},
+		{"physical-retry", poolDir, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make(map[string]int)
+			stat := func(path string) (os.FileInfo, error) {
+				calls[path]++
+				return os.Stat(path)
 			}
-		}
-	}
-}
-
-func assertAliasConflictPreserved(t *testing.T, poolDir string, entries ...WorktreeEntry) {
-	t.Helper()
-	original := writeAliasFixture(t, poolDir, entries...)
-	key, err := os.ReadFile(stateKeyPath(poolDir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadState(poolDir); err == nil || !strings.Contains(err.Error(), "conflicting alias records") {
-		t.Fatalf("ambiguous read was accepted: %v", err)
-	}
-	if err := WriteState(poolDir, State{Version: stateVersion, Worktrees: entries}); err == nil || !strings.Contains(err.Error(), "conflicting alias records") {
-		t.Fatalf("ambiguous write was accepted: %v", err)
-	}
-	called := false
-	err = ValidateReleasePreconditions(poolDir, entries[0].Path, ReleasePreconditions{}, func() error { called = true; return nil })
-	if err == nil || called {
-		t.Fatalf("ambiguous state reached mutation: called=%t err=%v", called, err)
-	}
-	persisted, err := os.ReadFile(stateFilePath(poolDir))
-	if err != nil || string(persisted) != string(original) {
-		t.Fatalf("ambiguous state was rewritten: %v", err)
-	}
-	persistedKey, err := os.ReadFile(stateKeyPath(poolDir))
-	if err != nil || string(persistedKey) != string(key) {
-		t.Fatalf("ambiguous state key was rewritten: %v", err)
-	}
-	if _, err := os.Stat(entries[0].Path); err != nil {
-		t.Fatalf("ambiguous worktree was removed: %v", err)
-	}
-}
-
-func TestReadWriteState_UnprovenAliasRecordsFailClosed(t *testing.T) {
-	for _, backend := range []string{"git", "jj"} {
-		for _, reverse := range []bool{false, true} {
-			t.Run(backend+"/"+map[bool]string{false: "disk-first", true: "alias-first"}[reverse], func(t *testing.T) {
-				base := t.TempDir()
-				poolDir := filepath.Join(base, "pool")
-				var diskPath string
-				if backend == "git" {
-					diskPath = makeFakeWorktree(t, poolDir, "1", "repo")
-				} else {
-					diskPath = makeFakeJJWorktree(t, poolDir, "1", "repo")
-				}
-				alias := filepath.Join(base, "alias")
-				if err := os.Symlink(poolDir, alias); err != nil {
-					t.Skipf("symlinks unavailable: %v", err)
-				}
-				a := WorktreeEntry{Name: "1", Path: diskPath, CreatedAt: time.Unix(1000, 0).UTC(), SeedInventoryKnown: true}
-				b := a
-				b.Path = filepath.Join(alias, "1", "repo")
-				if reverse {
-					a, b = b, a
-				}
-				assertAliasConflictPreserved(t, poolDir, a, b)
-			})
-		}
-	}
-}
-
-func TestReadWriteState_RegistrationDoesNotResolveConflictingRecords(t *testing.T) {
-	for _, mode := range []string{"lease", "seed", "unmatched-backlink", "foreign-backlink", "quarantine", "registered-unknown", "registered-unknown-live-alias", "registered-unknown-seeded-alias"} {
-		for _, reverse := range []bool{false, true} {
-			t.Run(mode+"/"+map[bool]string{false: "disk-first", true: "alias-first"}[reverse], func(t *testing.T) {
-				poolDir, diskPath, aliasPath, backlinkPath := registeredAliasFixture(t)
-				a := WorktreeEntry{Name: "1", Path: diskPath, CreatedAt: time.Unix(1000, 0).UTC(), SeedInventoryKnown: true}
-				b := a
-				b.Path = aliasPath
-				switch mode {
-				case "lease":
-					a.Leased, b.Leased = true, true
-					a.LeaseID, b.LeaseID = "same-lease", "same-lease"
-					a.LeaseHolder, b.LeaseHolder = "owner", "owner"
-				case "seed":
-					a.SeededPaths, b.SeededPaths = []string{"cache"}, []string{"cache"}
-					a.SeedBackend, b.SeedBackend = "git", "git"
-				case "unmatched-backlink":
-					thirdAlias := filepath.Join(filepath.Dir(poolDir), "third-alias")
-					if err := os.Symlink(poolDir, thirdAlias); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(backlinkPath, []byte(filepath.Join(thirdAlias, "1", "repo", ".git")+"\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
-				case "foreign-backlink":
-					foreignMarker := filepath.Join(t.TempDir(), ".git")
-					if err := os.WriteFile(foreignMarker, []byte("unrelated"), 0644); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(backlinkPath, []byte(foreignMarker+"\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
-				case "quarantine":
-					a, b = quarantineEntry("1", diskPath, ""), quarantineEntry("1", aliasPath, "")
-				case "registered-unknown":
-					a = quarantineEntry("1", diskPath, "")
-				case "registered-unknown-live-alias":
-					a = quarantineEntry("1", diskPath, "")
-					b.Leased, b.LeaseID, b.LeaseHolder = true, "live", "owner"
-				case "registered-unknown-seeded-alias":
-					a = quarantineEntry("1", diskPath, "")
-					b.SeededPaths, b.SeedBackend = []string{"cache"}, "git"
-				}
-				if reverse {
-					a, b = b, a
-				}
-				assertAliasConflictPreserved(t, poolDir, a, b)
-			})
-		}
-	}
-}
-
-func TestReadWriteState_RealJJIdleAliasesFailClosed(t *testing.T) {
-	for _, reverse := range []bool{false, true} {
-		t.Run(map[bool]string{false: "original-first", true: "alias-first"}[reverse], func(t *testing.T) {
-			origin, poolDir := setupJJCloneIdentity(t)
-			repoDir := filepath.Join(filepath.Dir(poolDir), "jjrepo")
-			runJJCloneIdentity(t, "git", "clone", "--colocate", origin, repoDir)
-			diskPath := filepath.Join(poolDir, "1", "repo")
-			if err := os.MkdirAll(filepath.Dir(diskPath), 0755); err != nil {
+			got, err := recoverMissingStateEntriesWithStat(tc.root, state, stat)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := vcs.AddWorktree(repoDir, diskPath, "main"); err != nil {
-				t.Fatal(err)
+			if len(got.Worktrees) != len(state.Worktrees) {
+				t.Fatalf("scan registered %d entries for %d directories", len(got.Worktrees), len(state.Worktrees))
 			}
-			alias := filepath.Join(filepath.Dir(poolDir), "alias")
-			if err := os.Symlink(poolDir, alias); err != nil {
-				t.Skipf("symlinks unavailable: %v", err)
+			for i, wt := range state.Worktrees {
+				if calls[wt.Path] != tc.wantStats {
+					t.Errorf("recorded path %s statted %d times, want %d", wt.Path, calls[wt.Path], tc.wantStats)
+				}
+				if entry := got.Worktrees[i]; entry.Path != wt.Path || !entry.Leased || entry.LeaseID != wt.LeaseID || entry.LeaseHolder != wt.LeaseHolder {
+					t.Fatalf("scan changed recorded lease: %+v", entry)
+				}
 			}
-			a := WorktreeEntry{Name: "1", Path: diskPath, CreatedAt: time.Unix(1000, 0).UTC(), SeedInventoryKnown: true}
-			b := a
-			b.Path = filepath.Join(alias, "1", "repo")
-			if reverse {
-				a, b = b, a
-			}
-			assertAliasConflictPreserved(t, poolDir, a, b)
 		})
 	}
 }
 
-func TestReadState_IdleAliasQuarantinePreservesRegisteredRecord(t *testing.T) {
-	for _, reverse := range []bool{false, true} {
-		for _, freed := range []bool{false, true} {
-			t.Run(map[bool]string{false: "original-first", true: "alias-first"}[reverse]+"/"+map[bool]string{false: "quarantined", true: "auto-freed"}[freed], func(t *testing.T) {
-				poolDir, diskPath, aliasPath, backlinkPath := registeredAliasFixture(t)
-				if err := os.WriteFile(backlinkPath, []byte(filepath.Join(aliasPath, ".git")+"\n"), 0644); err != nil {
-					t.Fatal(err)
-				}
-				original := WorktreeEntry{Name: "1", Path: aliasPath, CreatedAt: time.Unix(1000, 0).UTC(), SeedInventoryKnown: true}
-				duplicate := quarantineEntry("1", diskPath, "")
-				if freed {
-					releaseEntry(&duplicate)
-				}
-				entries := []WorktreeEntry{original, duplicate}
-				originalIndex := 0
-				if reverse {
-					entries[0], entries[1] = entries[1], entries[0]
-					originalIndex = 1
-				}
-				writeAliasFixture(t, poolDir, entries...)
-				original = entries[originalIndex]
-				got, err := ReadState(poolDir)
-				if err != nil || len(got.Worktrees) != 1 || !reflect.DeepEqual(got.Worktrees[0], original) {
-					t.Fatalf("registered idle record changed: %#v (%v), want %#v", got.Worktrees, err, original)
-				}
-				if err := WriteState(poolDir, got); err != nil {
-					t.Fatal(err)
-				}
-				reloaded, err := ReadState(poolDir)
-				if err != nil || len(reloaded.Worktrees) != 1 || !reflect.DeepEqual(reloaded.Worktrees[0], original) {
-					t.Fatalf("reloaded idle record changed: %#v (%v), want %#v", reloaded.Worktrees, err, original)
-				}
-				found, err := FindByPath(poolDir, diskPath)
-				if err != nil || found == nil || !reflect.DeepEqual(*found, original) {
-					t.Fatalf("alias lookup changed idle record: %#v (%v)", found, err)
-				}
-			})
+func TestPoolPathIdentity(t *testing.T) {
+	poolDir := t.TempDir()
+	path := makeFakeWorktree(t, poolDir, "1", "repo")
+	alias := filepath.Join(t.TempDir(), "pool")
+	if err := os.Symlink(poolDir, alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	recorded := filepath.Join(alias, "1", "repo")
+	want := WorktreeEntry{Name: "1", Path: recorded, Leased: true, LeaseID: "lease-one", LeaseHolder: "holder"}
+	if err := WriteState(poolDir, State{Worktrees: []WorktreeEntry{want}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{poolDir, alias, poolDir} {
+		state, err := ReadState(root)
+		if err != nil {
+			t.Fatal(err)
 		}
+		if len(state.Worktrees) != 1 {
+			t.Fatalf("ReadState(%s) registered %d entries for one directory", root, len(state.Worktrees))
+		}
+		if state.Worktrees[0].Path != recorded || state.Worktrees[0].LeaseID != want.LeaseID {
+			t.Fatalf("ReadState changed the recorded lease: %+v", state.Worktrees)
+		}
+		if err := WriteState(root, state); err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{path, recorded} {
+			got, err := FindByPath(root, target)
+			if err != nil || got == nil || got.Path != recorded || got.LeaseID != want.LeaseID {
+				t.Fatalf("FindByPath(%s, %s) = %+v, %v", root, target, got, err)
+			}
+			got, err = releasableWorktree(&state, target, ReleasePreconditions{ExpectedLeaseID: &want.LeaseID})
+			if err != nil || got == nil || got.Path != recorded {
+				t.Fatalf("release lookup(%s) = %+v, %v", target, got, err)
+			}
+		}
+	}
+}
+
+func TestPoolPathIdentityUnmatched(t *testing.T) {
+	poolDir := t.TempDir()
+	missing := filepath.Join(poolDir, "missing")
+	existing := t.TempDir()
+	state := State{Worktrees: []WorktreeEntry{{Name: "missing", Path: missing}, {Name: "existing", Path: existing}}}
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{filepath.Join(poolDir, "other-missing"), t.TempDir()} {
+		got, err := FindByPath(poolDir, target)
+		if err != nil || got != nil {
+			t.Fatalf("unmanaged FindByPath(%s) = %+v, %v", target, got, err)
+		}
+		if got, err := releasableWorktree(&state, target, ReleasePreconditions{}); err == nil || got != nil {
+			t.Fatalf("unmanaged release lookup(%s) = %+v, %v", target, got, err)
+		}
+	}
+	// Exact recorded paths still identify damaged or missing entries.
+	got, err := FindByPath(poolDir, missing)
+	if err != nil || got == nil || got.Path != missing {
+		t.Fatalf("missing recorded path lookup = %+v, %v", got, err)
+	}
+}
+
+func TestReleasePathIdentity(t *testing.T) {
+	repoDir, _ := setupRepo(t)
+	poolDir := filepath.Join(t.TempDir(), "pool")
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(poolDir, alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	path, err := AcquireLease(repoDir, poolDir, 1, nil, "holder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(poolDir, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasPath := filepath.Join(alias, rel)
+	entry, err := FindByPath(alias, aliasPath)
+	if err != nil || entry == nil || entry.Path != path {
+		t.Fatalf("canonical recorded path lookup = %+v, %v", entry, err)
+	}
+	wrongID := "not-the-lease"
+	if err := ReleaseConditional(alias, aliasPath, "", ReleasePreconditions{ExpectedLeaseID: &wrongID}, nil); err == nil {
+		t.Fatal("alias bypassed the lease identity precondition")
+	}
+	if err := Release(alias, filepath.Join(poolDir, "missing")); err == nil {
+		t.Fatal("released a nonexistent unmanaged path")
+	}
+	if err := Release(alias, t.TempDir()); err == nil {
+		t.Fatal("released a distinct directory")
+	}
+	if err := ReleaseConditional(alias, aliasPath, "", ReleasePreconditions{ExpectedLeaseID: &entry.LeaseID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 1 || state.Worktrees[0].Path != path || state.Worktrees[0].Leased {
+		t.Fatalf("release did not preserve the canonical entry: %+v, %v", state, err)
+	}
+}
+
+// aliasedPool returns a pool directory and a second spelling of it, standing in
+// for a symlinked root or a second mount of the same filesystem.
+func aliasedPool(t *testing.T) (string, string) {
+	t.Helper()
+	return aliasedPoolOf(t, t.TempDir())
+}
+
+func aliasedPoolOf(t *testing.T, poolDir string) (string, string) {
+	t.Helper()
+	alias := filepath.Join(t.TempDir(), "pool")
+	if err := os.Symlink(poolDir, alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	return poolDir, alias
+}
+
+func TestCollapseAliasedEntriesKeepsTheReservation(t *testing.T) {
+	poolDir, alias := aliasedPool(t)
+	makeFakeWorktree(t, poolDir, "1", "repo")
+	makeFakeWorktree(t, poolDir, "2", "repo")
+	older := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	newer := older.Add(24 * time.Hour)
+	for _, tc := range []struct {
+		name     string
+		physical WorktreeEntry
+		aliased  WorktreeEntry
+		wantPath string
+		wantID   string
+	}{
+		{"leased original beats free twin",
+			WorktreeEntry{Leased: true, LeaseID: "a", LeaseHolder: "session-a", CreatedAt: older},
+			WorktreeEntry{CreatedAt: newer}, poolDir, "a"},
+		{"leased twin beats free original",
+			WorktreeEntry{CreatedAt: older},
+			WorktreeEntry{Leased: true, LeaseID: "b", LeaseHolder: "session-b", CreatedAt: newer}, alias, "b"},
+		{"explicit lease beats recovered lease",
+			WorktreeEntry{Leased: true, LeaseHolder: RecoveredLeaseHolder, CreatedAt: older},
+			WorktreeEntry{Leased: true, LeaseID: "c", LeaseHolder: "session-c", CreatedAt: newer}, alias, "c"},
+		{"recovered lease beats free twin",
+			WorktreeEntry{CreatedAt: older},
+			WorktreeEntry{Leased: true, LeaseHolder: RecoveredLeaseHolder, CreatedAt: newer}, alias, ""},
+		{"interrupted acquisition beats older recovered lease",
+			WorktreeEntry{Leased: true, LeaseHolder: RecoveredLeaseHolder, CreatedAt: older},
+			WorktreeEntry{Leased: true, LeaseHolder: acquisitionIncompleteLeaseHolder, CreatedAt: newer}, alias, ""},
+		{"interrupted acquisition beats newer recovered lease",
+			WorktreeEntry{Leased: true, LeaseHolder: acquisitionIncompleteLeaseHolder, CreatedAt: older},
+			WorktreeEntry{Leased: true, LeaseHolder: RecoveredLeaseHolder, CreatedAt: newer}, poolDir, ""},
+		{"two free entries keep the older",
+			WorktreeEntry{CreatedAt: newer},
+			WorktreeEntry{CreatedAt: older}, alias, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			physical, aliased := tc.physical, tc.aliased
+			physical.Name, physical.Path = "1", filepath.Join(poolDir, "1", "repo")
+			aliased.Name, aliased.Path = "1", filepath.Join(alias, "1", "repo")
+			other := WorktreeEntry{Name: "2", Path: filepath.Join(poolDir, "2", "repo"), CreatedAt: older}
+			got := collapseAliasedEntries(State{Worktrees: []WorktreeEntry{physical, other, aliased}}, os.Stat)
+			if len(got.Worktrees) != 2 {
+				t.Fatalf("got %d entries, want 2: %+v", len(got.Worktrees), got.Worktrees)
+			}
+			kept := got.Worktrees[0]
+			if kept.Name != "1" {
+				kept = got.Worktrees[1]
+			}
+			if want := filepath.Join(tc.wantPath, "1", "repo"); kept.Path != want || kept.LeaseID != tc.wantID {
+				t.Fatalf("kept %s lease %q, want %s lease %q", kept.Path, kept.LeaseID, want, tc.wantID)
+			}
+		})
+	}
+}
+
+func TestCollapseAliasedEntriesLeavesDistinctSlotsAlone(t *testing.T) {
+	poolDir := t.TempDir()
+	otherPool := t.TempDir()
+	makeFakeWorktree(t, poolDir, "1", "repo")
+	makeFakeWorktree(t, otherPool, "1", "repo")
+	state := State{Worktrees: []WorktreeEntry{
+		{Name: "1", Path: filepath.Join(poolDir, "1", "repo"), Leased: true, LeaseID: "a"},
+		{Name: "1", Path: filepath.Join(otherPool, "1", "repo")},
+		{Name: "1", Path: filepath.Join(poolDir, "missing", "repo")},
+	}}
+	if got := collapseAliasedEntries(state, os.Stat); len(got.Worktrees) != 3 {
+		t.Fatalf("merged entries that are different or unprovable directories: %+v", got.Worktrees)
+	}
+}
+
+func TestReadStateDropsFreeTwinOfLeasedSlot(t *testing.T) {
+	poolDir, alias := aliasedPool(t)
+	makeFakeWorktree(t, poolDir, "1", "repo")
+	leased := WorktreeEntry{Name: "1", Path: filepath.Join(poolDir, "1", "repo"), CreatedAt: time.Now().Add(-time.Hour).UTC(),
+		Leased: true, LeaseID: "lease-1", LeaseHolder: "session-a", LeasedAt: time.Now().Add(-time.Hour).UTC()}
+	twin := WorktreeEntry{Name: "1", Path: filepath.Join(alias, "1", "repo"), CreatedAt: time.Now().UTC()}
+	setSeedInventory(&leased, nil, true)
+	setSeedInventory(&twin, nil, true)
+	if err := WriteState(poolDir, State{Worktrees: []WorktreeEntry{leased, twin}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{poolDir, alias} {
+		got, err := ReadState(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Worktrees) != 1 || !got.Worktrees[0].Leased || got.Worktrees[0].LeaseID != "lease-1" || got.Worktrees[0].Path != leased.Path {
+			t.Fatalf("ReadState(%s) = %+v, want only the leased entry", root, got.Worktrees)
+		}
+	}
+}
+
+func TestCollapseAliasedEntriesKeepsEveryOrdinaryLease(t *testing.T) {
+	poolDir, alias := aliasedPool(t)
+	_, secondAlias := aliasedPoolOf(t, poolDir)
+	makeFakeWorktree(t, poolDir, "1", "repo")
+	created := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	state := State{Worktrees: []WorktreeEntry{
+		{Name: "1", Path: filepath.Join(poolDir, "1", "repo"), Leased: true, LeaseID: "a", LeaseHolder: "session-a", CreatedAt: created},
+		{Name: "1", Path: filepath.Join(secondAlias, "1", "repo"), CreatedAt: created.Add(time.Hour)},
+		{Name: "1", Path: filepath.Join(alias, "1", "repo"), Leased: true, LeaseID: "b", LeaseHolder: "session-b", CreatedAt: created.Add(2 * time.Hour)},
+	}}
+	got := collapseAliasedEntries(state, os.Stat)
+	if len(got.Worktrees) != 2 {
+		t.Fatalf("got %d entries, want the two leases: %+v", len(got.Worktrees), got.Worktrees)
+	}
+	for i, want := range []WorktreeEntry{state.Worktrees[0], state.Worktrees[2]} {
+		if entry := got.Worktrees[i]; entry.Path != want.Path || !entry.Leased || entry.LeaseID != want.LeaseID || entry.LeaseHolder != want.LeaseHolder {
+			t.Fatalf("entry %d = %+v, want the lease %q on %s", i, entry, want.LeaseID, want.Path)
+		}
+	}
+}
+
+func TestCollapseAliasedEntriesStatsOnlyRepeatedSlotNames(t *testing.T) {
+	poolDir, alias := aliasedPool(t)
+	for _, name := range []string{"1", "2", "3"} {
+		makeFakeWorktree(t, poolDir, name, "repo")
+	}
+	entry := func(root, name string) WorktreeEntry {
+		return WorktreeEntry{Name: name, Path: filepath.Join(root, name, "repo")}
+	}
+	for _, tc := range []struct {
+		name      string
+		state     State
+		wantStats map[string]int
+	}{
+		{"unique names", State{Worktrees: []WorktreeEntry{entry(poolDir, "1"), entry(alias, "2"), entry(poolDir, "3")}}, map[string]int{}},
+		{"one repeated name", State{Worktrees: []WorktreeEntry{entry(poolDir, "1"), entry(poolDir, "2"), entry(alias, "2"), entry(poolDir, "3")}},
+			map[string]int{filepath.Join(poolDir, "2", "repo"): 1, filepath.Join(alias, "2", "repo"): 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make(map[string]int)
+			collapseAliasedEntries(tc.state, func(path string) (os.FileInfo, error) {
+				calls[path]++
+				return os.Stat(path)
+			})
+			if len(calls) != len(tc.wantStats) {
+				t.Fatalf("statted %v, want %v", calls, tc.wantStats)
+			}
+			for path, want := range tc.wantStats {
+				if calls[path] != want {
+					t.Errorf("%s statted %d times, want %d", path, calls[path], want)
+				}
+			}
+		})
+	}
+}
+
+func TestReturnOfDoublyLeasedSlotClearsOnlyItsOwnLease(t *testing.T) {
+	repoDir, _ := setupRepo(t)
+	poolDir := filepath.Join(t.TempDir(), "pool")
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, alias := aliasedPoolOf(t, poolDir)
+	first, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "session-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(poolDir, first.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 1 {
+		t.Fatalf("state after acquire: %+v, %v", state, err)
+	}
+	twin := state.Worktrees[0]
+	twin.Path, twin.LeaseID, twin.LeaseHolder = filepath.Join(alias, rel), "lease-b", "session-b"
+	setSeedInventory(&twin, nil, true)
+	state.Worktrees = append(state.Worktrees, twin)
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err = ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 2 || state.Worktrees[0].LeaseID != first.LeaseID || state.Worktrees[1].LeaseID != "lease-b" {
+		t.Fatalf("read dropped a lease only its holder may return: %+v, %v", state.Worktrees, err)
+	}
+	if err := Release(alias, twin.Path); err != nil {
+		t.Fatal(err)
+	}
+	state, err = ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 1 {
+		t.Fatalf("state after session-b returned: %+v, %v", state.Worktrees, err)
+	}
+	if kept := state.Worktrees[0]; kept.Path != first.Path || !kept.Leased || kept.LeaseID != first.LeaseID || kept.LeaseHolder != "session-a" {
+		t.Fatalf("session-b's return changed session-a's lease: %+v", kept)
+	}
+}
+
+// README "Recovering missing pool state": an interrupted acquisition is never
+// freed automatically. A read that kept the older twin instead would quarantine
+// it as recovered once the state key is gone, and the recovery pass before the
+// next command would free a clean slot and hand out the unfinished worktree.
+func TestInterruptedAcquisitionOnTwinIsNotFreedByRecovery(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	path := idleSlots(t, repoDir, poolDir, 1)[0]
+	_, alias := aliasedPoolOf(t, poolDir)
+	rel, err := filepath.Rel(poolDir, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := entryFor(t, poolDir, path)
+	twin := WorktreeEntry{Name: original.Name, Path: filepath.Join(alias, rel), CreatedAt: original.CreatedAt.Add(time.Hour),
+		Leased: true, LeaseHolder: acquisitionIncompleteLeaseHolder, LeasedAt: original.CreatedAt.Add(time.Hour)}
+	writeRawState(t, poolDir, State{Version: stateVersion, Worktrees: []WorktreeEntry{original, twin}})
+	if err := os.Remove(stateKeyPath(poolDir)); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := AcquireLease(repoDir, poolDir, 1, nil, "session-b"); err == nil {
+		t.Fatalf("handed out %s, the worktree of an interrupted acquisition", got)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 1 {
+		t.Fatalf("state after the refused acquire: %+v, %v", state.Worktrees, err)
+	}
+	if kept := state.Worktrees[0]; kept.Path != twin.Path || !kept.Leased || kept.LeaseHolder != acquisitionIncompleteLeaseHolder {
+		t.Fatalf("the interrupted acquisition lost its quarantine: %+v", kept)
+	}
+}
+
+// liveOwner returns the owner identity of this test process, which ownerAlive
+// reports alive, and the same PID under another start time, which it reports
+// gone: the reservation of a process whose PID has since been reused.
+func liveOwner(t *testing.T) (pid int32, startedAt, staleStartedAt int64) {
+	t.Helper()
+	pid = int32(os.Getpid())
+	startedAt, ok := process.StartedAt(pid)
+	if !ok {
+		t.Skip("this process's start time is unavailable")
+	}
+	return pid, startedAt, startedAt - 1
+}
+
+func TestCollapseAliasedEntriesKeepsLiveOwnerReservations(t *testing.T) {
+	poolDir, alias := aliasedPool(t)
+	makeFakeWorktree(t, poolDir, "1", "repo")
+	pid, startedAt, stale := liveOwner(t)
+	older := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	newer := older.Add(24 * time.Hour)
+	physicalPath, aliasPath := filepath.Join(poolDir, "1", "repo"), filepath.Join(alias, "1", "repo")
+	liveGet := WorktreeEntry{OwnerPID: pid, OwnerStartedAt: startedAt, CreatedAt: newer}
+	for _, tc := range []struct {
+		name     string
+		physical WorktreeEntry
+		aliased  WorktreeEntry
+		want     []string
+	}{
+		{"live owner stays beside an ordinary lease",
+			WorktreeEntry{Leased: true, LeaseID: "a", LeaseHolder: "session-a", CreatedAt: older},
+			liveGet, []string{physicalPath, aliasPath}},
+		{"live owner stays beside a recovered lease",
+			WorktreeEntry{Leased: true, LeaseHolder: RecoveredLeaseHolder, CreatedAt: older},
+			liveGet, []string{physicalPath, aliasPath}},
+		{"two live owners both stay",
+			WorktreeEntry{OwnerPID: pid, OwnerStartedAt: startedAt, CreatedAt: older},
+			liveGet, []string{physicalPath, aliasPath}},
+		{"live owner beats older twin whose owner is gone",
+			WorktreeEntry{OwnerPID: pid, OwnerStartedAt: stale, CreatedAt: older},
+			liveGet, []string{aliasPath}},
+		{"live owner beats older free twin",
+			WorktreeEntry{CreatedAt: older},
+			liveGet, []string{aliasPath}},
+		{"live owner beats older destroy whose process is gone",
+			WorktreeEntry{Destroying: true, OwnerPID: pid, OwnerStartedAt: stale, CreatedAt: older},
+			liveGet, []string{aliasPath}},
+		{"recovered lease beats older destroy whose process is gone",
+			WorktreeEntry{Destroying: true, OwnerPID: pid, OwnerStartedAt: stale, CreatedAt: older},
+			WorktreeEntry{Leased: true, LeaseHolder: RecoveredLeaseHolder, CreatedAt: newer}, []string{aliasPath}},
+		{"live destroy beats older recovered lease",
+			WorktreeEntry{Leased: true, LeaseHolder: RecoveredLeaseHolder, CreatedAt: older},
+			WorktreeEntry{Destroying: true, OwnerPID: pid, OwnerStartedAt: startedAt, CreatedAt: newer}, []string{aliasPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			physical, aliased := tc.physical, tc.aliased
+			physical.Name, physical.Path = "1", physicalPath
+			aliased.Name, aliased.Path = "1", aliasPath
+			recorded := map[string]WorktreeEntry{physicalPath: physical, aliasPath: aliased}
+			got := collapseAliasedEntries(State{Worktrees: []WorktreeEntry{physical, aliased}}, os.Stat)
+			if len(got.Worktrees) != len(tc.want) {
+				t.Fatalf("got %d entries, want %v: %+v", len(got.Worktrees), tc.want, got.Worktrees)
+			}
+			for i, path := range tc.want {
+				want := recorded[path]
+				if entry := got.Worktrees[i]; entry.Path != path || entry.OwnerPID != want.OwnerPID || entry.OwnerStartedAt != want.OwnerStartedAt ||
+					entry.Destroying != want.Destroying || entry.Leased != want.Leased || entry.LeaseID != want.LeaseID {
+					t.Fatalf("entry %d = %+v, want %+v unchanged", i, entry, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveGetOnTwinSurvivesReturnOfTheOtherLease(t *testing.T) {
+	repoDir, _ := setupRepo(t)
+	poolDir := filepath.Join(t.TempDir(), "pool")
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, alias := aliasedPoolOf(t, poolDir)
+	pid, startedAt, _ := liveOwner(t)
+	first, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "session-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(poolDir, first.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 1 {
+		t.Fatalf("state after acquire: %+v, %v", state, err)
+	}
+	twin := WorktreeEntry{Name: state.Worktrees[0].Name, Path: filepath.Join(alias, rel), CreatedAt: time.Now().UTC(), OwnerPID: pid, OwnerStartedAt: startedAt}
+	setSeedInventory(&twin, nil, true)
+	state.Worktrees = append(state.Worktrees, twin)
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Release(poolDir, first.Path); err != nil {
+		t.Fatal(err)
+	}
+	if path, err := Acquire(repoDir, poolDir, 1, nil); err == nil {
+		t.Fatalf("handed out %s while a live get still holds it", path)
+	}
+	state, err = ReadState(poolDir)
+	if err != nil || len(state.Worktrees) != 1 {
+		t.Fatalf("state after session-a returned: %+v, %v", state.Worktrees, err)
+	}
+	if kept := state.Worktrees[0]; kept.Path != twin.Path || kept.Leased || kept.OwnerPID != pid || kept.OwnerStartedAt != startedAt {
+		t.Fatalf("the live get's reservation changed: %+v", kept)
+	}
+	if err := ReleaseConditional(alias, twin.Path, "", ReleasePreconditions{RequireOwnedByCaller: true}, nil); err != nil {
+		t.Fatalf("the live get could not release its own reservation: %v", err)
 	}
 }

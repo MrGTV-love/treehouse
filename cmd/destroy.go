@@ -174,14 +174,14 @@ func warnDestroyTargetRepoHooks(targets []pool.WorktreeEntry) {
 // named worktree, ascending to the pool directory or falling back to the
 // repository-configured pool.
 func resolveDestroyPoolFromWorktree(wtPath string) (string, error) {
-	target, err := resolveReturnPath(wtPath, true)
+	poolDir, _, err := resolveReturnPoolDir(wtPath, true)
 	if err != nil {
 		if errors.Is(err, errReturnWorktreeUnmanaged) {
 			return "", fmt.Errorf("worktree %s is not managed by treehouse", wtPath)
 		}
 		return "", err
 	}
-	return target.poolDir, nil
+	return poolDir, nil
 }
 
 // resolveDestroyPoolFromTarget resolves the pool named by a --all target. The

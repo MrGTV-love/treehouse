@@ -96,28 +96,21 @@ func validateLeaseArgs(cmd *cobra.Command, args []string) error {
 }
 
 // resolveLeasePathTarget returns the pool and slot name for --path. The path
-// finds its own pool through resolveReturnPath, the resolver 'return <path>'
+// finds its own pool through resolveReturnPoolDir, the resolver 'return <path>'
 // uses, so the two verbs agree on what a managed worktree is.
 func resolveLeasePathTarget(path string) (poolDir, name string, err error) {
 	wtPath, err := filepath.Abs(path)
 	if err != nil {
 		return "", "", err
 	}
-	target, err := resolveReturnPath(wtPath, true)
+	poolDir, entry, err := resolveReturnPoolDir(wtPath, true)
 	if err != nil {
 		if errors.Is(err, errReturnWorktreeUnmanaged) {
 			return "", "", fmt.Errorf("worktree %s is not managed by treehouse", wtPath)
 		}
 		return "", "", err
 	}
-	entry, err := pool.FindByPath(target.poolDir, target.path)
-	if err != nil {
-		return "", "", err
-	}
-	if entry == nil {
-		return "", "", fmt.Errorf("worktree %s is not managed by treehouse", wtPath)
-	}
-	return target.poolDir, entry.Name, nil
+	return poolDir, entry.Name, nil
 }
 
 func leaseRunE(cmd *cobra.Command, args []string) error {

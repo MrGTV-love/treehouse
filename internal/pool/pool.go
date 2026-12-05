@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,11 +28,13 @@ const (
 	StatusLeased       = "leased"
 	StatusHere         = "you're here"
 	StatusDamaged      = "damaged"
+	StatusLocked       = "locked"
 	// StatusUnverified is a slot whose process table could not be read: the
 	// question "is anything running here?" has no answer, so nothing decided
 	// from the process list (in-use) or from its absence (damaged, dirty,
 	// available) is reported. Leased, a live owner reservation, and "you're
 	// here" are facts known without a scan and still outrank it.
+	// Invalid markers and recovery inspection errors still report StatusDamaged.
 	StatusUnverified = "unverified"
 )
 
@@ -39,6 +42,10 @@ const (
 // requester's clone reuse identity is unreadable. It never denotes a state or
 // membership read failure.
 var ErrRequesterIdentity = errors.New("cannot verify requester clone identity")
+
+// DamagedWorktreeAdvice is shared by status and prune when a slot's marker
+// cannot be verified. It does not authorize bypassing the removal checks.
+const DamagedWorktreeAdvice = "inspect the worktree and repair its VCS marker before reuse. Check removal restrictions before deleting it"
 
 // WorktreeStatus describes one managed worktree as reported by List.
 type WorktreeStatus struct {
@@ -71,6 +78,11 @@ type WorktreeStatus struct {
 	// instead of leaving Branch empty, so a read failure is never mistaken for
 	// a detached HEAD.
 	BranchErr string
+	// LockError explains a HEAD.lock obstruction independently of leases.
+	LockError string
+	// LockOwned reports that LockError is a Treehouse-owned HEAD.lock, which
+	// return can recover; anonymous locks need manual inspection.
+	LockOwned bool
 	// RecoveryReason explains why a recovered lease is held: always the
 	// persistent-quarantine notice, and empty for any other entry.
 	RecoveryReason string
@@ -188,6 +200,20 @@ type acquireOptions struct {
 	hookStderr io.Writer
 }
 
+// ErrPoolFull matches (errors.Is) every acquisition that failed only because
+// the pool holds max_trees worktrees and none is reusable. Callers use it to
+// add configuration-source advice the pool package cannot know.
+var ErrPoolFull = errors.New("pool is full")
+
+type poolFullError struct{ msg string }
+
+func (e *poolFullError) Error() string        { return e.msg }
+func (e *poolFullError) Is(target error) bool { return target == ErrPoolFull }
+
+func poolFullf(format string, args ...any) error {
+	return &poolFullError{msg: fmt.Sprintf(format, args...)}
+}
+
 // Acquire reserves a clean worktree from the pool with a short-lived owner
 // reservation (the calling process). It is the backing call for the interactive
 // `treehouse get` subshell.
@@ -254,6 +280,10 @@ var (
 
 const acquisitionIncompleteLeaseHolder = "quarantined: acquisition state incomplete"
 
+func IsQuarantinedLeaseHolder(holder string) bool {
+	return holder == RecoveredLeaseHolder || holder == acquisitionIncompleteLeaseHolder
+}
+
 func persistState(poolDir string, state State) error {
 	err := writeState(poolDir, state)
 	if err == nil {
@@ -274,10 +304,6 @@ func persistState(poolDir string, state State) error {
 		return err
 	}
 	state, marshalErr := prepareStateForWrite(poolDir, state)
-	if marshalErr != nil {
-		return err
-	}
-	state, _, marshalErr = normalizeStatePaths(state)
 	if marshalErr != nil {
 		return err
 	}
@@ -549,6 +575,12 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 	selection, scanErr := snapshotWorktreeProcesses()
 	checkReset := vcs.NewResetChecker()
 	otherFlavor, otherClone, unverifiedClone := 0, 0, 0
+	var lockErrors []string
+	noteLock := func(err error) {
+		if errors.Is(err, vcs.ErrWorktreeLocked) {
+			lockErrors = append(lockErrors, err.Error())
+		}
+	}
 	canReclaim := identityErr == nil && wantFlavor == "git"
 	mayReclaim := len(snapshot.Worktrees) == poolSize && canReclaim
 	var foreignCandidates []int
@@ -668,6 +700,9 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 				return reject("live process")
 			}
 			dirty, err := vcs.IsDirty(wt.Path)
+			if err != nil || dirty {
+				noteLock(vcs.HeadLockError(wt.Path))
+			}
 			if err != nil {
 				return reject("checkout status unavailable")
 			}
@@ -694,6 +729,7 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 			acquisitionStage("validated", wt.Path)
 			err = prepareReused(repoRoot, branch, resetRef, head, claim, opts, &acquired)
 			if errors.Is(err, errCandidateRejected) {
+				noteLock(err)
 				return reject("final validation refused reset")
 			}
 			return err
@@ -764,17 +800,20 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 		}
 	}
 	if claim == nil {
+		if len(lockErrors) > 0 {
+			return LeaseInfo{}, poolFullf("all %d worktrees are in use, dirty, or locked (max_trees = %d): %s%s. Run 'treehouse status' to see details", poolSize, poolSize, strings.Join(lockErrors, "; "), reclaimDetails)
+		}
 		if otherFlavor > 0 {
-			return LeaseInfo{}, fmt.Errorf("all %d worktrees are in use, dirty, or hold the other backend's worktrees (%d %s-flavored; the repository selects %s)%s. Run 'treehouse status' to see details, destroy old-flavor worktrees to migrate the pool, or increase max_trees in treehouse.toml", poolSize, otherFlavor, map[string]string{"git": "jj", "jj": "git"}[wantFlavor], wantFlavor, reclaimDetails)
+			return LeaseInfo{}, poolFullf("all %d worktrees are in use, dirty, or hold the other backend's worktrees (%d %s-flavored; the repository selects %s)%s. Run 'treehouse status' to see details, destroy old-flavor worktrees to migrate the pool, or increase max_trees in treehouse.toml", poolSize, otherFlavor, map[string]string{"git": "jj", "jj": "git"}[wantFlavor], wantFlavor, reclaimDetails)
 		}
 		if otherClone > 0 || unverifiedClone > 0 {
 			msg := fmt.Sprintf("all %d worktrees are in use, dirty, or not provably this clone's (%d belong to another clone; %d whose clone identity cannot be verified; max_trees = %d). A worktree is reused only by the clone it belongs to", poolSize, otherClone, unverifiedClone, poolSize)
 			if identityErr != nil {
 				msg += fmt.Sprintf(", and this repository's clone identity cannot be verified: %v", identityErr)
 			}
-			return LeaseInfo{}, fmt.Errorf("%s%s. Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", msg, reclaimDetails)
+			return LeaseInfo{}, poolFullf("%s%s. Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", msg, reclaimDetails)
 		}
-		return LeaseInfo{}, fmt.Errorf("all %d worktrees are in use or dirty (max_trees = %d)%s. Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", poolSize, poolSize, reclaimDetails)
+		return LeaseInfo{}, poolFullf("all %d worktrees are in use or dirty (max_trees = %d)%s. Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", poolSize, poolSize, reclaimDetails)
 	}
 	var acquired LeaseInfo
 	err = func() error {
@@ -806,7 +845,9 @@ func prepareReused(repoRoot, branch, resetRef, head string, claim *acquisitionCl
 	}
 	acquisitionStage("reset", wt.Path)
 	if err := vcs.ResetWorktreeToRefWithSeededPaths(wt.Path, resetRef, head, true, seededPaths); err != nil {
-		return errCandidateRejected
+		// Keep the cause so a HEAD.lock obstruction can be named if the
+		// pool turns out to be full.
+		return fmt.Errorf("%w: %w", errCandidateRejected, err)
 	}
 	acquisitionStage("verified", wt.Path)
 	state.Worktrees[i].BaseBranch = opts.baseBranch
@@ -1138,10 +1179,10 @@ func markAcquired(wt *WorktreeEntry, opts acquireOptions) error {
 // identifies the worktree's current lease or observed reservation.
 var ErrLeasePreconditionFailed = errors.New("lease precondition failed")
 
-// ErrRecoveredEntry reports that a release refusing recovered entries found the
-// worktree carrying RecoveredLeaseHolder. A recovered entry is a persistent
-// quarantine, so bulk return refuses it; an operator may release it by naming
-// the slot.
+// ErrRecoveredEntry reports that a release with RefuseRecovered found a
+// quarantined lease, as identified by IsQuarantinedLeaseHolder. A recovered
+// entry is a persistent quarantine, so bulk return refuses it; only a return
+// naming the slot may release it.
 var ErrRecoveredEntry = errors.New("recovered entry")
 
 // ErrOwnerPreconditionFailed reports that a release no longer identifies the
@@ -1187,10 +1228,200 @@ type ReleasePreconditions struct {
 	// live agent home, or a later acquisition - would still reset the worktree
 	// and clear that reservation when its subshell exits.
 	RequireOwnedByCaller bool
-	// RefuseRecovered refuses a worktree carrying RecoveredLeaseHolder. A bulk
-	// release sets it so an entry recovered after the listing, under the same
-	// state lock as the release, is left for a return that names it.
+	// RefuseRecovered refuses leased entries identified by IsQuarantinedLeaseHolder,
+	// including incomplete acquisitions. Bulk release checks it under the state
+	// lock so quarantine applied after listing still requires a named return.
 	RefuseRecovered bool
+	// RequireClean releases only a worktree whose reset would lose nothing:
+	// no live process, no uncommitted or seeded-file change, and a head
+	// landed on a remote-tracking ref or the base it would be parked on. Only
+	// ReleaseConditional judges it, under its state lock: it snapshots HEAD
+	// and the reset target, judges every check against that snapshot without
+	// changing anything, and judges them again immediately before the reset.
+	// Any refusal is a *NotCleanError that left the worktree, its checkout,
+	// and any lease exactly as they were found. Such a release never runs
+	// beforeReset: terminating processes or detaching HEAD is exactly what it
+	// must not do.
+	RequireClean bool
+}
+
+// CleanBlocker names what stopped a RequireClean release. The values are a
+// machine-readable contract.
+type CleanBlocker string
+
+const (
+	BlockedByProcesses   CleanBlocker = "processes"
+	BlockedByDirty       CleanBlocker = "dirty"
+	BlockedByUnpushed    CleanBlocker = "unpushed"
+	BlockedByUnsupported CleanBlocker = "unsupported"
+)
+
+// NotCleanError reports a RequireClean release that left the worktree and any
+// lease on it exactly as they were found.
+type NotCleanError struct {
+	Path    string
+	Blocker CleanBlocker
+	Detail  string
+}
+
+func (e *NotCleanError) Error() string {
+	return fmt.Sprintf("worktree %s is not clean (%s): %s", e.Path, e.Blocker, e.Detail)
+}
+
+// resetIfClean is the RequireClean reset: snapshot, verify against the
+// snapshot, then act. HEAD and the reset target are recorded first, so a
+// commit that lands while the checks run moves HEAD off the snapshot and the
+// guarded reset refuses it instead of resetting it away. Nothing is changed -
+// no detach, no hook, no signal - until every check has passed, and the guarded
+// reset runs them all again after it has locked and compared HEAD, immediately
+// before it removes or rewrites anything.
+func resetIfClean(wt *WorktreeEntry, base string, seededPaths []string) error {
+	backend := vcs.WorktreeBackendName(wt.Path)
+	if backend == "jj" {
+		return &NotCleanError{Path: wt.Path, Blocker: BlockedByUnsupported, Detail: "--if-clean cannot verify and reset jj workspaces atomically; it is available only for git worktrees"}
+	}
+	if backend == "" {
+		return &NotCleanError{Path: wt.Path, Blocker: BlockedByDirty, Detail: "its VCS marker is missing or unreadable, so its contents cannot be verified"}
+	}
+	snapshot := func() (ref, head string, err error) {
+		// Only the resolved target and the recorded HEAD are used; whether HEAD
+		// is merged into the base is deliberately not required, because work
+		// that landed on any remote-tracking ref is safe to reset away from.
+		_, ref, head, err = vcs.IsWorktreeSafeToReset(wt.Path, base)
+		if err == nil && (ref == "" || head == "") {
+			err = fmt.Errorf("cannot resolve HEAD or the reset target of %s", wt.Path)
+		}
+		return ref, head, err
+	}
+	ref, head, err := snapshot()
+	if err != nil {
+		return err
+	}
+	verify := func() error { return checkClean(wt, base, head, seededPaths) }
+	if err := verify(); err != nil {
+		return err
+	}
+	resetErr := vcs.ResetWorktreeToRefVerified(wt.Path, ref, head, seededPaths, verify)
+	if resetErr == nil {
+		return nil
+	}
+	var notClean *NotCleanError
+	if errors.As(resetErr, &notClean) {
+		return resetErr
+	}
+	// The guarded reset refused before changing anything. When the worktree
+	// moved underneath it, name what the move left behind; otherwise report
+	// the failure itself. Neither is ever a success.
+	if _, now, err := snapshot(); err == nil && now != head {
+		if err := checkClean(wt, base, now, seededPaths); err != nil {
+			return err
+		}
+		return fmt.Errorf("HEAD of %s moved during the return (%s to %s); nothing was changed, so retry: %w", wt.Path, head, now, resetErr)
+	}
+	return resetErr
+}
+
+// checkClean reports the first reason a reset of wt to base would destroy work
+// or pull a worktree out from under a live process, judging landedness against
+// head, the recorded snapshot. Processes come first: a worktree something is
+// still writing into has no stable dirtiness to judge. Every check fails
+// closed, so what cannot be verified refuses.
+func checkClean(wt *WorktreeEntry, base, head string, seededPaths []string) error {
+	refuse := func(blocker CleanBlocker, detail string) error {
+		return &NotCleanError{Path: wt.Path, Blocker: blocker, Detail: detail}
+	}
+	procs, err := findProcessesInWorktree(wt.Path)
+	if err == nil {
+		procs, err = dropProtectedProcesses(procs)
+	}
+	if err != nil {
+		return refuse(BlockedByProcesses, fmt.Sprintf("cannot verify which processes use it (%v)", err))
+	}
+	if len(procs) > 0 {
+		names := make([]string, len(procs))
+		for i, p := range procs {
+			names[i] = p.String()
+		}
+		return refuse(BlockedByProcesses, "live processes are using it: "+strings.Join(names, ", "))
+	}
+	if detail := vcs.UncommittedWork(wt.Path); detail != "" {
+		return refuse(BlockedByDirty, detail)
+	}
+	if detail := seededChanges(wt.Path, seededPaths); detail != "" {
+		return refuse(BlockedByDirty, detail)
+	}
+	if !vcs.IsCommitLanded(wt.Path, head, base) {
+		return refuse(BlockedByUnpushed, fmt.Sprintf("HEAD %s has commits that no remote-tracking ref or the base branch contains, or containment cannot be verified", head))
+	}
+	return nil
+}
+
+// seededChanges describes a seeded file the reset would delete although it no
+// longer matches the file it was copied from, or "" when there is none. The
+// reset removes every trusted seeded path without reading it, and the files
+// are ignored, so no dirtiness check sees an edit to one. A seeded file
+// already gone has nothing left to lose; one whose source is gone or
+// unreadable cannot be verified and refuses.
+func seededChanges(worktreePath string, seededPaths []string) string {
+	if len(seededPaths) == 0 {
+		return ""
+	}
+	repoRoot, err := vcs.FindMainRepoRootFrom(worktreePath)
+	if err != nil {
+		return fmt.Sprintf("cannot locate the repository its seeded files were copied from (%v)", err)
+	}
+	source, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return fmt.Sprintf("cannot open the repository its seeded files were copied from (%v)", err)
+	}
+	defer source.Close()
+	worktree, err := os.OpenRoot(worktreePath)
+	if err != nil {
+		return fmt.Sprintf("cannot open it to verify its seeded files (%v)", err)
+	}
+	defer worktree.Close()
+	for _, name := range seededPaths {
+		rel := filepath.FromSlash(name)
+		copiedInfo, err := worktree.Lstat(rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Sprintf("cannot verify seeded file %s (%v)", name, err)
+		}
+		if !copiedInfo.Mode().IsRegular() {
+			return fmt.Sprintf("seeded file %s is not a regular file", name)
+		}
+		copied, err := readSeed(worktree, rel)
+		if err != nil {
+			return fmt.Sprintf("cannot verify seeded file %s (%v)", name, err)
+		}
+		original, err := readSeed(source, rel)
+		if err != nil {
+			return fmt.Sprintf("seeded file %s cannot be compared with the file it was copied from (%v)", name, err)
+		}
+		if !bytes.Equal(copied, original) {
+			return fmt.Sprintf("seeded file %s differs from the file it was copied from", name)
+		}
+	}
+	return ""
+}
+
+// readSeed returns the regular-file bytes seeding writes for a path.
+func readSeed(root *os.Root, rel string) ([]byte, error) {
+	info, err := root.Lstat(rel)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case info.Mode().IsRegular():
+		data, err := root.ReadFile(rel)
+		return data, err
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := root.Readlink(rel)
+		return []byte(target), err
+	}
+	return nil, fmt.Errorf("%s is neither a regular file nor a symlink", rel)
 }
 
 // Release resets a managed worktree, clears its short-lived owner reservation or
@@ -1243,8 +1474,8 @@ func ValidateReleasePreconditions(poolDir, worktreePath string, preconditions Re
 // A markerless slot (its .git/.jj marker is gone) is never reset or asked for a
 // branch: dispatch on such a path falls back to the configured backend, which
 // in an in-project pool resolves the repository ENCLOSING the pool. Its
-// reservation is still cleared so the slot is not stuck leased, and the damaged
-// slot is left for destroy; acquire refuses to reuse it.
+// reservation is still cleared so the slot is not stuck leased. Clearing the
+// reservation does not repair the marker or make the slot reusable.
 //
 // baseBranch parks the returned slot on the branch the pool cuts from; empty
 // falls back to the base the slot was acquired with, then to the inferred
@@ -1290,19 +1521,26 @@ func ReleaseConditional(poolDir, worktreePath, baseBranch string, preconditions 
 				branch = requested
 			}
 		}
+		seededPaths := wt.SeededPaths
+		if !wt.SeedInventoryKnown {
+			seededPaths = nil
+		}
+		if preconditions.RequireClean {
+			if err := resetIfClean(wt, branch, seededPaths); err != nil {
+				return err
+			}
+			warnUntrustedSeedInventory(wt)
+			wt.BaseBranch = requested
+			releaseEntry(wt)
+			return WriteState(poolDir, state)
+		}
 		if beforeReset != nil {
 			if err := beforeReset(); err != nil {
 				return err
 			}
 		}
-		if !wt.SeedInventoryKnown {
-			fmt.Fprintf(os.Stderr, "🌳 Warning: %s was recovered without a trusted record of the ignored files treehouse seeded into it; any such files are not cleaned up and remain in the worktree.\n", worktreePath)
-		}
+		warnUntrustedSeedInventory(wt)
 		if !markerless {
-			seededPaths := wt.SeededPaths
-			if !wt.SeedInventoryKnown {
-				seededPaths = nil
-			}
 			if err := vcs.ResetWorktreeWithSeededPaths(worktreePath, branch, seededPaths); err != nil {
 				// The base resolved when the caller checked it but not now (it
 				// was deleted in between). Park on the default rather than
@@ -1325,12 +1563,14 @@ func ReleaseConditional(poolDir, worktreePath, baseBranch string, preconditions 
 	})
 }
 
+func warnUntrustedSeedInventory(wt *WorktreeEntry) {
+	if !wt.SeedInventoryKnown {
+		fmt.Fprintf(os.Stderr, "🌳 Warning: %s was recovered without a trusted record of the ignored files treehouse seeded into it; any such files are not cleaned up and remain in the worktree.\n", wt.Path)
+	}
+}
+
 func releasableWorktree(state *State, worktreePath string, preconditions ReleasePreconditions) (*WorktreeEntry, error) {
-	for i := range state.Worktrees {
-		wt := &state.Worktrees[i]
-		if !samePath(wt.Path, worktreePath) {
-			continue
-		}
+	if wt := findWorktreeByPath(state, worktreePath); wt != nil {
 		if wt.Destroying {
 			return nil, fmt.Errorf("worktree %s is being destroyed", worktreePath)
 		}
@@ -1360,8 +1600,8 @@ func validateReleasePreconditions(wt WorktreeEntry, preconditions ReleasePrecond
 	if err := preconditions.check(); err != nil {
 		return err
 	}
-	if preconditions.RefuseRecovered && wt.Leased && wt.LeaseHolder == RecoveredLeaseHolder {
-		return fmt.Errorf("%w: worktree %s was recovered and is only returned by name", ErrRecoveredEntry, wt.Path)
+	if preconditions.RefuseRecovered && wt.Leased && IsQuarantinedLeaseHolder(wt.LeaseHolder) {
+		return fmt.Errorf("%w: worktree %s is quarantined and is only returned by name", ErrRecoveredEntry, wt.Path)
 	}
 	if preconditions.ExpectedReservation != nil && reservationOf(wt) != *preconditions.ExpectedReservation {
 		return fmt.Errorf("%w: worktree %s is no longer reserved as it was observed", ErrLeasePreconditionFailed, wt.Path)
@@ -1458,11 +1698,12 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 		// error is warned loudly on stderr (the diagnostic half), instead
 		// of silently presenting every slot as quiet.
 		procs, scanErr := findProcessesInWorktree(wt.Path)
+		flavor, markerErr := vcs.WorktreeBackendNameChecked(wt.Path)
 		ws := WorktreeStatus{
 			Name:           wt.Name,
 			Path:           wt.Path,
 			Status:         StatusAvailable,
-			Flavor:         vcs.WorktreeBackendName(wt.Path),
+			Flavor:         flavor,
 			RecoveryReason: recoveryReasonOf(wt),
 			RecoveryBackup: recoveryBackup(poolDir, wt.Name),
 			Reservation:    reservationOf(wt),
@@ -1489,12 +1730,17 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 		if branchErr != nil {
 			ws.BranchErr = branchErr.Error()
 		}
-		// The slot is classified WITHOUT the cwd, which is then laid over
-		// the answer. The ranking the operator sees is unchanged - leased
-		// and a live owner reservation still outrank "you're here", and it
-		// still outranks everything below - but the classification it hides
-		// is now known, so a caller can tell a slot somebody holds from one
-		// whose only claim is the shell standing in it.
+		locked := false
+		if lockErr := vcs.HeadLockError(wt.Path); lockErr != nil {
+			ws.LockError = lockErr.Error()
+			locked = errors.Is(lockErr, vcs.ErrWorktreeLocked)
+			ws.LockOwned = errors.Is(lockErr, vcs.ErrWorktreeLockOwned)
+			if wt.Leased && ws.LockOwned {
+				ws.LockError = strings.Replace(ws.LockError, "retry get or return", "run return", 1)
+			}
+		}
+		// Classify before overlaying the caller's cwd, so HeldOnlyByCwd
+		// distinguishes a held slot from an otherwise idle one.
 		// healState already checked this identity while taking the snapshot.
 		owned := wt.OwnerPID != 0
 		switch {
@@ -1511,6 +1757,8 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 			ws.Status = StatusInUse
 		case ws.Flavor == "":
 			ws.Status = StatusDamaged
+		case locked:
+			ws.Status = StatusLocked
 		default:
 			if dirty, _ := vcs.IsDirty(wt.Path); dirty {
 				ws.Status = StatusDirty
@@ -1524,13 +1772,13 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 				ws.Status = StatusForeignIdle
 			}
 		}
-		// Damaged is not overlaid. A missing marker is a different kind of
-		// fact from the reservations above: it says the slot's own contents
-		// cannot be judged at all, which is what `destroy` - not `return` -
-		// answers, and standing in such a slot does not make it any more
-		// readable. The recovery-scan case below already forces damaged
-		// back over the overlay for exactly this reason.
-		if !wt.Leased && !owned && ws.Status != StatusDamaged && process.WorktreeContainsCwd(wt.Path, cwd) {
+		// Damaged and locked are not overlaid. Standing in a damaged slot
+		// (marker missing, unreadable, or invalid) does not make its contents
+		// verifiable, and a locked slot needs recovery or inspection, so cwd
+		// must not hide either classification from bulk-return filtering.
+		// The recovery-scan and marker checks below force damaged back over
+		// the overlay for the same reason.
+		if !wt.Leased && !owned && ws.Status != StatusDamaged && ws.Status != StatusLocked && process.WorktreeContainsCwd(wt.Path, cwd) {
 			ws.HeldOnlyByCwd = ws.Status == StatusAvailable || ws.Status == StatusForeignIdle || ws.Status == StatusUnknownReuse
 			ws.Status = StatusHere
 		}
@@ -1544,6 +1792,10 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 		if wt.RecoveryError != "" {
 			ws.Status = StatusDamaged
 			ws.BranchErr = wt.RecoveryError
+		}
+		if markerErr != nil {
+			ws.Status = StatusDamaged
+			ws.BranchErr = markerErr.Error()
 		}
 
 		result = append(result, ws)
@@ -1579,12 +1831,7 @@ func FindByPath(poolDir, path string) (*WorktreeEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, wt := range state.Worktrees {
-		if samePath(wt.Path, path) {
-			return &wt, nil
-		}
-	}
-	return nil, nil
+	return findWorktreeByPath(&state, path), nil
 }
 
 func healState(poolDir string, state State) (State, error) {

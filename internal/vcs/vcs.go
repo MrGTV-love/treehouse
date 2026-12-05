@@ -394,6 +394,20 @@ func LocalBranchExists(repoRoot, branch string) (bool, error) {
 // Callers must preserve the worktree for possible post-checkout hook output.
 var ErrBranchCreated = gitvcs.ErrBranchCreated
 
+var (
+	ErrWorktreeLocked    = gitvcs.ErrHeadLocked
+	ErrWorktreeLockOwned = gitvcs.ErrHeadLockOwned
+)
+
+// HeadLockError reports a Git slot's HEAD lock without changing it. It never
+// reads a jj or markerless slot through the enclosing Git repository.
+func HeadLockError(worktreePath string) error {
+	if WorktreeBackendName(worktreePath) != "git" {
+		return nil
+	}
+	return gitvcs.HeadLockError(worktreePath)
+}
+
 // CreateBranch creates and checks out a new Git branch at worktreePath's
 // current HEAD. Branch creation is deliberately Git-only; jj bookmarks have
 // different ownership semantics and are not implied by this operation.
@@ -490,15 +504,14 @@ func slotMarkerBackend(path string) Backend {
 	return nil
 }
 
-// slotMarkerBackend reports the backend a worktree's own marker names: a
-// .git entry means a git worktree, a .jj directory means a jj workspace.
-// Pool slots hold exactly one of the two (jj workspaces are never
-// colocated), so the marker identifies what the slot actually is regardless
+// WorktreeBackendNameChecked distinguishes a missing marker from one that
+// cannot be trusted. Linked Git worktrees must pass registration validation
+// before callers use the backend to read or modify the slot.
 func WorktreeBackendNameChecked(path string) (string, error) {
 	if present, err := markerPresent(filepath.Join(path, ".git")); err != nil {
 		return "", err
 	} else if present {
-		if _, err := os.Stat(filepath.Join(path, ".git")); err != nil {
+		if err := gitvcs.ValidateWorktreeRegistration(path); err != nil {
 			return "", fmt.Errorf("resolving .git marker in %s: %w", path, err)
 		}
 		return "git", nil
@@ -515,14 +528,6 @@ func WorktreeBackendNameChecked(path string) (string, error) {
 		}
 	}
 	return "", nil
-}
-
-func RegisteredWorktreePath(worktreePath string) (string, error) {
-	name, err := WorktreeBackendNameChecked(worktreePath)
-	if err != nil || name != "git" {
-		return "", err
-	}
-	return gitvcs.RegisteredWorktreePath(worktreePath)
 }
 
 // markerPresent reports whether path itself exists, without following
@@ -557,13 +562,16 @@ func backendForRemoval(repoRoot, path string) Backend {
 }
 
 // destructiveBackendForWorktree dispatches the operations that rewrite a
-// worktree's checkout (reset, detach). Unlike backendForWorktree it refuses a
-// path holding no .git or .jj marker instead of falling back to the
+// worktree's checkout (reset, detach). Unlike backendForWorktree it refuses
+// paths with missing or invalid markers instead of falling back to the
 // configured backend, which in an in-project pool would resolve — and rewrite
 // — the repository ENCLOSING the pool. Callers guard markerless slots first;
 // this refusal is defense in depth. Pool slots are the only callers of these
 // operations, so ordinary directories are unaffected.
 func destructiveBackendForWorktree(path string) (Backend, error) {
+	if _, err := WorktreeBackendNameChecked(path); err != nil {
+		return nil, err
+	}
 	if b := slotMarkerBackend(path); b != nil {
 		return b, nil
 	}
@@ -620,6 +628,19 @@ func ResetWorktreeToRefWithSeededPaths(worktreePath, ref, expectedHead string, r
 		return err
 	}
 	return b.ResetWorktreeToRefWithSeededPaths(worktreePath, ref, expectedHead, requireClean, seededPaths)
+}
+
+// ResetWorktreeToRefVerified is the guarded reset with requireClean, plus
+// verify, which runs while HEAD's lock is held, after HEAD is compared and
+// immediately before anything is removed or rewritten. An error from verify
+// aborts the reset with nothing changed. Like the other clean-return helpers
+// it is Git-only: jj takes no lock that could hold a verdict until its reset,
+// so any other slot is refused.
+func ResetWorktreeToRefVerified(worktreePath, ref, expectedHead string, seededPaths []string, verify func() error) error {
+	if err := requireGitSlot(worktreePath); err != nil {
+		return err
+	}
+	return gitvcs.ResetWorktreeToRefVerified(worktreePath, ref, expectedHead, seededPaths, verify)
 }
 
 // IsWorktreeSafeToReset reports whether worktreePath can be reset to branch
@@ -705,6 +726,36 @@ func IsHeadMergedIntoRef(worktreePath, ref string) (bool, error) {
 // IsDirty reports tracked or untracked local changes in the worktree.
 func IsDirty(worktreePath string) (bool, error) {
 	return backendForWorktree(worktreePath).IsDirty(worktreePath)
+}
+
+// UncommittedWork describes the local changes a reset of a Git slot would
+// discard, or returns "" when there are none. It is Git-only and fails closed:
+// a slot whose own marker is not a valid Git one is described, never read
+// through the repository enclosing an in-project pool.
+func UncommittedWork(worktreePath string) string {
+	if err := requireGitSlot(worktreePath); err != nil {
+		return err.Error()
+	}
+	return gitvcs.UncommittedWork(worktreePath)
+}
+
+// IsCommitLanded reports whether every commit reachable from commit is
+// contained in a remote-tracking ref or the local base branch of a Git slot.
+// It is Git-only and fails closed (false).
+func IsCommitLanded(worktreePath, commit, base string) bool {
+	return requireGitSlot(worktreePath) == nil && gitvcs.IsCommitLanded(worktreePath, commit, base)
+}
+
+// requireGitSlot admits only a slot whose own marker is a valid Git one.
+func requireGitSlot(worktreePath string) error {
+	name, err := WorktreeBackendNameChecked(worktreePath)
+	if err != nil {
+		return err
+	}
+	if name != "git" {
+		return fmt.Errorf("%s is not a Git worktree, so it cannot be verified", worktreePath)
+	}
+	return nil
 }
 
 // ShortHash returns a short stable hash of s, used for pool directory naming.

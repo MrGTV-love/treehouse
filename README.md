@@ -207,9 +207,10 @@ You can instead keep the pool [inside the project](#in-project-storage) with `--
 | `enter`   | `--print-path` | Print only the worktree's absolute path to stdout instead of opening a subshell (for `cd "$(treehouse enter --print-path 1)"`) |
 | `status`  | `--json` | Print worktree status and lease metadata as JSON |
 | `return`  | `--force` | Clean, reset, and return without prompting |
-| `return`  | `--all`   | Return every held worktree in this repository's pool; leaves alone slots `status` reports `available`, `foreign-idle`, `unknown-reuse` or `damaged`, and a `you're here` slot nobody else holds |
+| `return`  | `--all`   | Return held worktrees in this repository's pool; skip slots `status` reports `available`, `foreign-idle`, `unknown-reuse`, `damaged` or quarantined, a `you're here` slot nobody else holds, and a `locked` slot whose `HEAD.lock` is not Treehouse-owned |
 | `return`  | `--if-lease-id` | Return only if the current lease has the expected per-acquisition identity |
 | `return`  | `--if-lease-holder` | Return only if the current lease has the expected holder |
+| `return`  | `--if-clean` | Return only if no live process, uncommitted or changed seeded file, or unpushed commit would be lost; otherwise exit `4` and print the blocker. Git worktrees only: jj workspaces are refused with `unsupported` |
 | `prune`   | `--yes`   | Delete listed prune candidates instead of doing a dry run |
 | `prune`   | `--all`   | Sweep every managed pool under the user-level treehouse root |
 | `prune`   | `--global` | Alias for `--all` |
@@ -281,7 +282,7 @@ Treehouse reads the supplied file once before acquisition. A missing or unreadab
 
 Treehouse refreshes selected files whenever it creates or reuses a worktree. On Unix-like systems, it preserves regular-file permissions, including executable bits. A source symlink becomes a regular file containing the symlink target text; Treehouse never follows it or creates a destination symlink. Rooted filesystem operations prevent selected paths and existing destination symlinks from escaping either checkout.
 
-If seeding fails, acquisition fails too. A newly created worktree is removed; if cleanup fails, or if a reused worktree was only partly refreshed, Treehouse records it as leased and quarantined so a later `get` cannot hand it out silently. Inspect it with `treehouse status`. If Treehouse reports it as recovered, its seeded-file inventory is unknown: remove it with `treehouse destroy <path> --include-leased --yes`, or return it by name as described in [Recovering missing pool state](#recovering-missing-pool-state), knowing that seeded ignored files stay in it. Other quarantined worktrees can be returned after they are safe to reuse.
+If seeding fails, acquisition fails too. A newly created worktree is removed; if cleanup fails, or if a reused worktree was only partly refreshed, Treehouse records it as leased and quarantined so a later `get` cannot hand it out silently. Inspect it with `treehouse status`. If status reports `damaged`, inspect and repair its VCS marker before reuse. Other recovered entries have an unknown seeded-file inventory. [Recovering missing pool state](#recovering-missing-pool-state) describes named return and its retained ignored files; [Destroying worktrees](#destroying-worktrees) gives the removal restrictions. Other quarantined worktrees can be returned after they are safe to reuse.
 
 ### Leasing a worktree (no subshell)
 
@@ -298,7 +299,7 @@ path=$(treehouse get --lease)
 It acquires a worktree exactly like `get`, but instead of opening a subshell it marks the worktree **leased** in treehouse's persistent state. By default it prints only the worktree's absolute path to stdout; `--json` prints the lease allocation instead. Every human-facing message goes to stderr, so either output mode stays clean. Each copy `get` checks for reuse or reclamation reports one line on stderr, `treehouse: checked <absolute copy path>: <accepted|refused|skipped>: <reason>`; an allocation into an empty pool checks no copy and prints none (see [Pool and lifecycle invariants](docs/design.md#pool-and-lifecycle-invariants)).
 
 An ordinary lease keeps a worktree out of later `get` and `prune`, regardless of whether any process runs inside it, until the lease is explicitly released. A recovered lease is a persistent quarantine: no command frees it implicitly (see [Recovering missing pool state](#recovering-missing-pool-state) for explicit inspection and recovery routes).
-A bulk `treehouse destroy <pool> --all` never removes it either; only naming its exact path with `treehouse destroy <path> --include-leased --yes` will.
+A bulk `treehouse destroy <pool> --all` never removes it either. Once its removal checks pass, removal requires naming its exact path with `--include-leased` and any other required flags. Invalid markers still block removal. See [Destroying worktrees](#destroying-worktrees).
 
 Pass `--lease-holder <label>` (or set `$TREEHOUSE_LEASE_HOLDER`) to record who holds the lease; `treehouse status` then shows it next to the `leased` state.
 
@@ -326,7 +327,7 @@ treehouse get --lease --no-fetch --json
 
 With `--no-fetch`, Treehouse resets or creates the worktree from existing local refs and skips fetches. The caller is responsible for ensuring those refs and objects are current. Ordinary reuse and allocation below the cap remain network-free. If acquisition needs to reclaim a foreign slot at the cap, it still queries live remote refs before deleting that checkout; stale local tracking refs cannot authorize deletion, and an unreachable remote cannot supply the required proof.
 
-`treehouse status --json` returns an array with `name`, `path`, `status`, `branch`, `detached`, `branch_error`, `recovery_reason`, `recovery_backup`, `flavor`, `lease_id`, `lease_holder`, `leased_at`, and `processes`. `recovery_reason` is set for every recovered lease; see [state recovery](#recovering-missing-pool-state) for its explicit return and holder-acknowledgment routes. `recovery_backup` is a recovery backup folder an earlier release left for the slot, set while that folder holds anything. `branch` names the checked-out branch of a git slot on a branch; it is empty for a detached HEAD, a jj slot, and a markerless (damaged) slot. `detached` is `true` only for a git slot on a detached HEAD (the state `treehouse get` leaves by default) and is omitted when false; `branch_error` is set when a slot's branch could not be read, so a read failure is never mistaken for a detached HEAD or an empty branch. `processes` is what `treehouse return` would terminate in that worktree, not every process whose working directory is inside it: the calling process and its ancestors are excluded, so running `status` from inside a pooled worktree reports what is resident in the slot instead of the shell you typed the command into. When the process table itself cannot be read, `status` is `unverified` and `processes` is empty: whether anything is running there is unknown, so the slot is not reported `available`, `dirty`, or `in-use`, and the error is printed as a warning on stderr. A lease, an owner reservation, or the slot you are standing in is still reported as such, because those facts do not depend on the scan. `flavor` is the backend the worktree's own marker identifies (`"git"` or `"jj"`) and is omitted when no marker is found. Non-leased entries use empty lease strings and a `null` timestamp. State files written before lease identities remain readable; their existing leases have an empty `lease_id` until released and acquired again.
+`treehouse status --json` returns an array with `name`, `path`, `status`, `branch`, `detached`, `branch_error`, `lock_error`, `recovery_reason`, `recovery_backup`, `flavor`, `lease_id`, `lease_holder`, `leased_at`, and `processes`. `recovery_reason` is set for every recovered lease; see [state recovery](#recovering-missing-pool-state) for its explicit return and holder-acknowledgment routes. `recovery_backup` is a recovery backup folder an earlier release left for the slot, set while that folder holds anything. `branch` names the checked-out branch of a git slot on a branch; it is empty for a detached HEAD, a jj slot, and a markerless (damaged) slot. `detached` is `true` only for a git slot on a detached HEAD (the state `treehouse get` leaves by default) and is omitted when false; `branch_error` is set when a slot's branch could not be read, so a read failure is never mistaken for a detached HEAD or an empty branch. `processes` is what `treehouse return` would terminate in that worktree, not every process whose working directory is inside it: the calling process and its ancestors are excluded, so running `status` from inside a pooled worktree reports what is resident in the slot instead of the shell you typed the command into. When the process table itself cannot be read, `status` is `unverified` and `processes` is empty: whether anything is running there is unknown, so the slot is not reported `available`, `dirty`, or `in-use`, and the error is printed as a warning on stderr. A lease, an owner reservation, or the slot you are standing in is still reported as such, because those facts do not depend on the scan. An invalid marker overrides those classifications as `damaged`. `flavor` is the backend the worktree's own marker identifies (`"git"` or `"jj"`) and is omitted when the marker is missing or cannot be verified. Non-leased entries use empty lease strings and a `null` timestamp. State files written before lease identities remain readable; their existing leases have an empty `lease_id` until released and acquired again.
 
 `treehouse status` takes its snapshot of pool membership and reservations under the pool lock, then releases the lock before it scans processes and inspects worktrees, so a slow scan never blocks `get`, `return`, or `prune`. A row is therefore a point-in-time snapshot taken without holding the lock, and it can be seconds to minutes old on a loaded host. `return --all` acts on rows, so it checks each slot again under the lock before it acts, as described below.
 
@@ -370,6 +371,8 @@ A name is the slot's own identity and belongs to it for its whole lifetime; it i
 
 An argument is read as a path first and only then as a name, so every argument that resolves today keeps resolving to exactly the same worktree. An argument holding a path separator is a path and only a path: its failure keeps reporting the path diagnosis rather than a misleading "no worktree named".
 
+Paths through a symlinked pool root and its physical location identify the same registered worktree. `return` and single-worktree `destroy` accept either spelling, while `status` keeps the path recorded in pool state. Changing only the root spelling does not create a second state entry or replace the existing lease. A state file written by an earlier release can record one worktree under both spellings; treehouse merges those entries each time it reads pool state. The most protective entry stays (a running `destroy`, then an ordinary lease, a recovered lease, a running `get`, and finally the oldest entry), along with every other entry that has a holder of its own (an ordinary lease, or a running `get` or `destroy`), so each session's `return` still clears only its own. The quarantine of an interrupted or failed acquisition counts as an ordinary lease here: it stays until it is returned by name. The remaining copies are dropped.
+
 #### Returning everything at once
 
 `treehouse return --all` returns every **held** worktree in the current repository's pool:
@@ -381,16 +384,16 @@ treehouse return --all
 # 🌳 Returned 2 of 2 held worktree(s); 0 skipped; 1 not held.
 ```
 
-Held means somebody has the slot: `leased`, `in-use`, `dirty`, `unverified`, and `you're here` when the slot is any of those underneath. Idle slots (`available`, `foreign-idle` and `unknown-reuse`) are left alone: they have no held claim to return, even when this clone cannot reuse them. A `damaged` slot's marker is missing or unreadable, so neither the detach nor the reset a return performs can be judged safe - `treehouse destroy`, which `status` spells out for such a slot, is what removes it. And a slot reported `you're here` that is otherwise parked, clean and quiet is held by nobody: your own shell standing in it is the only reason `status` does not call it idle (`available`, `foreign-idle` or `unknown-reuse`), and `treehouse enter` is documented to leave pool state untouched, so `--all` must not reset it either.
+Held means somebody has the slot or it needs recovery: `leased`, `in-use`, `dirty`, `unverified`, `locked` with a Treehouse-owned `HEAD.lock`, and `you're here` when the slot is any of those underneath. Idle slots (`available`, `foreign-idle` and `unknown-reuse`) are left alone: they have no held claim to return, even when this clone cannot reuse them. A `damaged` slot's marker is missing, unreadable, or invalid, so neither the detach nor the reset a return performs can be judged safe. See [Destroying worktrees](#destroying-worktrees) for removal restrictions. And a slot reported `you're here` that is otherwise parked, clean and quiet is held by nobody: your own shell standing in it is the only reason `status` does not call it idle (`available`, `foreign-idle` or `unknown-reuse`), and `treehouse enter` is documented to leave pool state untouched, so `--all` must not reset it either. Last, an idle `locked` slot whose `HEAD.lock` is anonymous needs manual inspection, so `--all` skips it.
 
-Naming any of them explicitly still returns it, including a bare `treehouse return` from inside the slot you are standing in: the narrow target is a deliberate act, while the bulk one must not surprise.
+Naming an available slot or the slot you are standing in explicitly still returns it. A named return can clear a missing-marker slot's reservation without resetting files, but it does not repair the marker or make the slot reusable. Inspect and repair invalid markers before reuse or removal.
 
 This target set is deliberately wider than the other bulk verbs. `prune` never touches a leased slot, and `destroy` removes one only when its exact path is named with `--include-leased`; `--all` clears leased and in-use slots. Those verbs delete a worktree, while a return keeps it in the pool, and reclaiming a whole pool whose agents are gone is what the verb is for. Terminate the agents first if they are still working.
 
 Two outcomes are reported as **skipped**, count against neither the returns nor the failures, and leave the slot exactly as it was:
 
 - **No longer the acquisition the listing saw.** `--all` lists the pool once and then works through it, so an earlier confirmation can hold the run open while a later slot changes state. The listing is a snapshot taken without the pool lock, so it can be as old as the whole scan. Each release is therefore pinned to the reservation the listing saw, and that pin is checked again under the state lock: a slot that was leased is refused unless that same lease is still on it - whether it was handed to someone else or simply returned in the meantime - and a slot that was not leased is refused if it has been leased since or has been reserved by a new plain `treehouse get` session, so a worker started after the listing is never terminated. The report says only that the slot is no longer the acquisition the run listed, because the reservation is all that was compared. That is also the whole guarantee: a slot whose processes changed without any reservation changing is still returned, which is what `--all` does to in-use slots by design.
-- **Still recovered.** A [recovered slot](#recovering-missing-pool-state) is a persistent quarantine and is always skipped by `--all`. A missing or invalid state key can relabel a whole pool at once. Each release checks again, under the state lock, whether the slot is recovered, so a slot recovered after the listing is skipped too, before the dirty confirmation. The run names `treehouse return <path>` for each remaining slot: after inspecting it, that named return releases it, confirming first if it has uncommitted changes, and warns that any ignored files treehouse seeded into it are not cleaned up. `treehouse destroy <path> --include-leased --yes` removes it instead.
+- **Still quarantined.** A [recovered slot](#recovering-missing-pool-state) is a persistent quarantine and is always skipped by `--all`, and so are incomplete acquisitions. Each release checks again, under the state lock, whether the slot is quarantined, before the dirty confirmation. See [Recovering missing pool state](#recovering-missing-pool-state) for inspection and named-return instructions.
 
 A slot another `get` is checking is reported as a **failure**, not a skip. Each release probes the get's per-slot fence without waiting under the state lock and refuses the slot before any action. If every held slot is fenced, nothing is returned and the run exits `1`.
 
@@ -403,6 +406,7 @@ Each worktree is returned exactly as naming it would be, including the confirmat
 | `0`  | The worktree was returned and any lease on it was released |
 | `1`  | The return failed: unmet lease conditions, process termination, or reset |
 | `3`  | The worktree was not returned, and is exactly as it was found: it has uncommitted changes and cleaning was declined, or the confirmation could not be answered |
+| `4`  | `--if-clean` only: the worktree was not returned, and it and its lease are exactly as they were found, because returning it would lose work or interrupt a process, or because it is a jj workspace (`unsupported`); stdout names the blocker |
 
 `--all` reports the same statuses for the whole run: `0` when every held worktree was returned or skipped, `3` when the only thing that stopped a return was an abort, and `1` when any worktree failed. A skip is never a failure: nothing went wrong, so a retry would only report it again. A run in which every held slot was skipped still exits `0` and leaves the pool exactly as it was - nothing it set out to return was still there to return. A failure outranks an abort because the two need opposite responses - retry one, clean or `--force` the other.
 
@@ -423,16 +427,39 @@ Treehouse compares supplied conditions while holding the pool state lock. A miss
 
 For backward compatibility, `treehouse return <path>` without either condition keeps its original unconditional path-only behavior. Existing path-only scripts and `treehouse get --lease` stdout are unchanged.
 
+A caller that must never discard work can add `--if-clean`:
+
+```sh
+blocker=$(treehouse return --if-lease-id "$lease_id" --if-clean "$path")
+```
+
+The return then refuses unless the worktree has no live process (the set `status` lists), no uncommitted changes (untracked files included, and tracked edits hidden by skip-worktree, assume-unchanged, or a submodule's ignore setting), no seeded file (see [Seeding gitignored files](#seeding-gitignored-files)) that differs from the file it was copied from or whose source is gone, and no commit that neither a remote-tracking ref nor the base branch it would be parked on contains. `--if-clean` supports Git worktrees only; jj workspaces are refused with `unsupported` (exit 4), unchanged. Treehouse records `HEAD` first and judges every check against that commit, after any lease condition matched and under the same pool lock as the reset, so a commit that lands after the caller's own checks is still seen. It changes nothing until every check has passed: it never prompts, never terminates processes, and never runs a checkout or its hooks. The reset then checks everything again immediately before it removes anything, and refuses if `HEAD` has moved. A process can still start in the final instant after the process check; that race cannot be fenced. For other refusals, the worktree, its checkout, and its lease are left exactly as found. Refusals exit `4`, and stdout is one word: `processes`, `dirty`, `unpushed`, or `unsupported`. Anything that cannot be verified refuses under the check it belongs to. `--if-clean` cannot be combined with `--force` or `--all`.
+
+### Recovering interrupted Git resets
+
+A killed `get` or `return` can leave `HEAD.lock` in a Git worktree's metadata directory. `status` reports an otherwise idle slot as `locked` and includes the lock diagnostic as `lock_error` in JSON; leased slots keep their lease status and also report the lock.
+
+On Git's files ref storage, Treehouse records ownership of new reset locks with a hard-link witness and holds an OS lock across the reset. A later `get` or `return` recovers the lock only when the witness matches, the OS lock can be acquired, and no unprotected worktree process remains. Recovery does not override dirtiness, ancestry, or lease checks. Status reports the lock without removing it.
+
+Anonymous locks, including those left by older Treehouse versions or Git itself, require manual inspection. The diagnostic names the exact lock: confirm that no Git or Treehouse operation owns it before removing it manually, then retry the command. `return --force` does not bypass this ownership check. It does terminate the processes that block recovery of a Treehouse-owned lock: when a plain `return` refuses because worktree processes are running, run `treehouse return --force <slot>`. `return --all` targets idle slots with a Treehouse-owned lock and skips idle slots with an anonymous lock. Filesystems without hard-link support retain the anonymous lock protocol and require the same manual recovery after an interrupted reset.
+
+Do not remove Treehouse's reset guard or witness files while an operation may be running; they are the ownership proof used for safe recovery.
+
 ### Recovering missing pool state
 
 Treehouse writes `treehouse-state.json` atomically, so a crash mid-write should leave the previous state file intact.
 If an existing state file is empty, truncated, or otherwise invalid, commands do not fail just because the JSON cannot be parsed.
 They print a warning and rebuild the pool entries from worktree directories still on disk.
-Commands also restore an on-disk worktree that is missing from an otherwise valid state file, covering the narrow case where worktree creation succeeded but recording its quarantine failed.
+Commands also restore an on-disk worktree that is missing from an otherwise valid state file.
 Every restored entry is marked `leased` because treehouse cannot know whether it was idle, in-use, or durably leased.
 Both routes scan the pool directory, so a worktree that `worktree_path` placed outside it is not rebuilt — see [Worktree path](#worktree-path) for how to remove one.
 
-Existing directories are matched by filesystem identity, including symlinks and case variants on case-insensitive filesystems such as default APFS and NTFS. They count as one slot, and `return`/`destroy` accept alias paths without bypassing lease, live-process or work-safety checks. Existing pools are not moved or renamed; genuinely distinct directories on a case-sensitive filesystem remain distinct. Legacy recovered aliases are consolidated only when the authoritative record can be identified; ambiguous or conflicting records leave the state file and worktrees intact for inspection. See the [pool/slot identity invariant](docs/design.md#pool-and-lifecycle-invariants) for the authority and registration rules.
+New acquisitions are recorded as `quarantined: acquisition state incomplete` before checkout starts. An interrupted acquisition keeps that reservation, even when its seeded-file inventory is unknown. It is never freed automatically or by `return --all`. If status reports `damaged`, inspect and repair its marker first. Otherwise, inspect the work and return it by name, or follow the [removal restrictions](#destroying-worktrees). Ignored files seeded before the interruption may remain after return because their inventory is unknown.
+
+A linked Git worktree whose registration does not point back to its own `.git` is reported as damaged and is never read or reset through that registration.
+See [Destroying worktrees](#destroying-worktrees) for removal restrictions on damaged slots.
+
+Existing directories are matched by filesystem identity, including symlinks and case variants on case-insensitive filesystems such as default APFS and NTFS. They count as one slot, and `return`/`destroy` accept alias paths without bypassing lease, live-process or work-safety checks. Existing pools are not moved or renamed; genuinely distinct directories on a case-sensitive filesystem remain distinct. Duplicate state entries that an earlier release recorded for one directory are merged as described under [Returning a worktree by name](#returning-a-worktree-by-name); see the [pool/slot identity invariant](docs/design.md#pool-and-lifecycle-invariants) for the rules.
 
 The recovered lease holder text alone does not prove JSON corruption: missing-entry recovery and inventory-authentication failures use the same holder. A JSON parse failure also prints an explicit corrupt/truncated-state warning.
 
@@ -445,7 +472,7 @@ This is a known limitation: such a rewrite drops the record of ignored files tha
 
 A recovered slot is a persistent quarantine. Treehouse never frees it, moves anything out of it, or hands it to another acquisition as a side effect of another command: `status`, `get`, normal `lease`, `prune` and a failed `return` leave a recovered slot and everything inside it exactly as they found it, however clean or merged it looks, and `get` at `max_trees` reports that the pool is full rather than reclaiming one. Only a `return` that names the slot releases it, for example `treehouse return <path> --if-lease-holder 'recovered: state file was corrupt or truncated; verify before reuse'`, which fails if the lease is no longer that one and, like every return, asks before it discards uncommitted changes. Earlier releases (3.0.2 and later releases before persistent recovered leases; see `treehouse capabilities --json`) automatically freed a recovered Git slot on the next command that examined pool state, moving its untracked files, without deleting them, into that slot's fixed backup folder first; this build never does, and never creates or writes such a folder. A folder an earlier release left sits beside the pool, in the treehouse root, and is named `treehouse-recovered-backup-<pool>-<slot>`: slot `1` of the pool `~/.treehouse/myrepo-a1b2c3` is backed up to `~/.treehouse/treehouse-recovered-backup-myrepo-a1b2c3-1`. While such a folder holds anything, `treehouse status` shows it next to the slot. Keep and inspect it; treehouse never removes it automatically.
 
-Every recovered slot, Git or jj, stays leased until returned by name, including during the holder acknowledgment below. `treehouse status` says so and tells you to inspect the slot, resolve any issue (active processes, tracked edits, an unpushed HEAD, anything treehouse cannot verify), and run `treehouse return <path>` by name. `treehouse return --all` skips every recovered slot. To remove one instead, name its exact path with `treehouse destroy <path> --include-leased --yes`; bulk `destroy --all` and prune leave recovered entries alone.
+Every recovered slot, Git or jj, stays leased until returned by name, including during the holder acknowledgment below. `treehouse status` says so. Damaged slots require marker inspection and repair before reuse; review the removal restrictions before deleting them. For other recovered slots it tells you to inspect the slot, resolve any issue (active processes, tracked edits, an unpushed HEAD, anything treehouse cannot verify), and run `treehouse return <path>` by name. `treehouse return --all` skips every recovered slot. For removal, see [Destroying worktrees](#destroying-worktrees); bulk `destroy --all` and prune leave recovered entries alone.
 
 If the slot still holds a live task, verify the copy and its real holder yourself, then acknowledge that holder **without returning the slot**:
 
@@ -481,6 +508,7 @@ A slot refused for an ignored path is listed under `unsafe ignored files`, and t
 A file that changes while its bytes are being compared (inode or file identity or change time differs before and after the read) refuses its slot. The final check also re-compares the source after pre-destroy hooks. It does not exclude concurrent writers: a write after that check and before native Git removal can still be deleted. This ignored-file judgment does not cover jj slots. Do not enable unattended prune until the unseeded and seeded-then-modified cases have passed through the actual deletion path at the installed binary's head; Treehouse installs no scheduler and cannot control schedules configured outside this repository.
 
 Skip output is grouped by reason so large global sweeps stay scannable.
+Before it deregisters or deletes anything, prune also walks each candidate without following symlinks and skips the slot as `removal blocked` when a directory in it lacks owner write or search permission, belongs to another user, or cannot be inspected (a build tool's read-only output directory, say), naming the path relative to the worktree. The directory the slot is removed from must grant write and search access, which a shared directory such as `/tmp` does, and is named by absolute path. The dry run reports the same skip, and the slot, its registration and its contents stay untouched. The ownership and permission checks do not apply on Windows or to the superuser.
 When `origin` exists, prune fetches it and checks the current remote default branch tracking ref first.
 Without `origin`, prune checks the local default branch ref first.
 If `origin` cannot be reached, prune reports `origin unreachable (cannot verify)` and leaves the worktree untouched, even when `--prune-orphans` is set.
@@ -505,16 +533,19 @@ Like prune, destroy judges and removes each worktree through its own owning repo
 There is no cross-pool or global destroy: `--all` without a pool path is an error, so a stray command can never reach beyond the pool you named.
 
 Destroy is a dry run by default.
-It prints a risk-revealing preview - one or more status labels (`[disposable]`, `[leased]`, `[in-use:<pid>]`, `[unmerged]`, `[dirty]`, `[unverified]`, or a comma-separated combination such as `[leased,dirty]`), the path, and the size of each target - and removes nothing.
+It prints a risk-revealing preview - one or more status labels (`[disposable]`, `[leased]`, `[in-use:<pid>]`, `[unmerged]`, `[dirty]`, `[unverified]`, `[damaged]`, or a comma-separated combination such as `[leased,dirty]`), the path, and the size of each target - and removes nothing.
 Pass `--yes` to execute.
 It never prints a blind "all worktrees destroyed"; the summary always reports exactly what was destroyed and what was skipped.
 
-A bare `treehouse destroy <pool> --all --yes` removes only slots classified as merged, clean, idle and unleased and SKIPS everything else, telling you which flag would include it. Unlike prune, this classification does not inspect ignored-file regenerability.
-Each risky class is its own opt-in, so removing risky worktrees can never be a reflexive `--yes`:
+A bare `treehouse destroy <pool> --all --yes` removes only slots classified as merged, clean, idle and unleased and SKIPS everything else, reporting the reason and any applicable opt-in flags. Unlike prune, this classification does not inspect ignored-file regenerability.
+
+Each removable risky class is its own opt-in, so removing risky worktrees can never be a reflexive `--yes`:
 
 - `--include-unlanded` also removes worktrees with uncommitted changes, a HEAD not merged into the default branch, or contents treehouse cannot verify, such as a missing backing repository (irreversible data loss).
 - `--include-in-use` also removes worktrees with a running process or owner reservation; their processes are terminated cleanly first and their pids are shown in the preview.
 - `--include-leased` also removes a leased worktree, but only when you name the exact worktree path. Leased worktrees are NEVER removed by `--all`; combining `--include-leased` with `--all` is rejected.
+
+Destroy refuses a present but invalid marker as `[damaged]`, even with all `--include-*` flags. Inspect and repair the marker before retrying. A genuinely absent marker and a proven missing backing repository remain `[unverified]` and require `--include-unlanded`, plus any flags for other reported risks.
 
 A single named worktree that is skipped for lack of a flag makes the command exit non-zero, so scripts notice that nothing happened.
 Bulk `--all` skips are normal and exit zero; inspect the summary to see what remains.
@@ -597,7 +628,8 @@ clone. Existing non-idle classifications take precedence over clone identity:
 | `in-use` | Has a live owner reservation or processes | No |
 | `leased` | Has a durable lease, even without processes | No |
 | `you're here` | Caller is standing in it; leases and owners still take precedence | No while the caller is there |
-| `damaged` | Its own VCS marker is missing or unreadable | No |
+| `damaged` | Its own VCS marker is missing, unreadable, or invalid | No |
+| `locked` | Idle, but its Git `HEAD.lock` is held (see [Recovering interrupted Git resets](#recovering-interrupted-git-resets)) | No until the lock is recovered |
 | `unverified` | Process table could not be read | Not proven idle; this status does not authorize reuse |
 
 An unreadable slot identity affects only that row (`unknown-reuse`) and does not
@@ -638,6 +670,9 @@ for the implementation's ownership, locking, and remote-proof checks.
 Keeping the existing shared cap avoids silently multiplying disk usage by the
 number of clones. Clones sharing a pool should configure the same `max_trees`;
 the limit is read from each invocation's config, not stored in pool state.
+
+
+`treehouse status` prints a `pool  N/MAX worktrees  (max_trees from <source>)` line above the table: `N` counts every slot listed below, `MAX` is the effective `max_trees`, and the source is the repo-level `treehouse.toml`, the user-level `config.toml`, or the built-in default. There is no flag or environment override for `max_trees`. At `N = MAX` the line adds how to raise the limit, naming the config file treehouse already reads (the repo-level file if it exists, else the user-level file, else a new repo-level `treehouse.toml`), and a `treehouse get` that cannot reuse a slot fails with the same source and advice after its usual message. `status --json` is unchanged.
 
 ### Base branch
 
@@ -778,7 +813,7 @@ Pooled jj workspaces inherit the opt-in from their main repository root, so an u
 
 The backend is resolved on every command, and existing pool slots keep the flavor they were created with: changing the opt-in does not convert worktrees already in the pool.
 `destroy` and `prune` handle each slot by its own flavor (its `.git` or `.jj` marker), so a git worktree is still cleanly deregistered from git even after opting the repository into jj, and vice versa.
-A slot whose marker is missing entirely (a damaged slot) is never reused, reset, or detached; `treehouse status` reports it as `damaged` even when you are standing in it, `treehouse return <path>` only clears its lease (and [`--all` leaves it alone](#returning-everything-at-once)), `treehouse lease` still protects it but reports an empty `base_branch` rather than reading one through a fallback backend, `prune` reports it as unverifiable, and `treehouse destroy <path> --include-unlanded` removes it.
+A slot whose marker is missing entirely is never reused, reset, or detached. `treehouse status` reports it as `damaged` even when you are standing in it. A named return only clears its reservation and does not repair the marker. [`return --all` leaves it alone](#returning-everything-at-once), `treehouse lease` still protects it but reports an empty `base_branch`, and `prune` reports it as unverifiable. Inspect the marker before reuse or removal. [Removal restrictions](#destroying-worktrees) distinguish a genuinely absent marker from an invalid registration, which remains protected regardless of include flags.
 `treehouse get` is flavor-aware too: it only reuses slots matching the backend the repository currently selects, and creates new slots with that backend, so a caller who opted in to jj is never handed a git worktree (or vice versa).
 Old-flavor slots stay in the pool untouched — `treehouse status` marks them, reports an idle one as `foreign-idle` because `get` will not take it, and they count toward `max_trees` — until you migrate them: `treehouse destroy` the old slots and re-acquire with `treehouse get`.
 
